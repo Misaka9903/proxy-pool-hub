@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import gzip
+import io
 import json
+import os
+import platform
 import secrets
 import shutil
 import socket
@@ -9,6 +13,7 @@ import sys
 import threading
 import time
 import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Any, Optional
 
@@ -17,7 +22,71 @@ try:
 except Exception:
     yaml = None
 
+DEFAULT_MIHOMO_VERSION = "v1.19.35"
 _CANDIDATE_MIHOMO_PATHS: list[str] = []
+
+
+def _resolve_mihomo_asset(version: str) -> tuple[Optional[str], Optional[str]]:
+    arch = platform.machine().lower()
+    if sys.platform == "win32" and arch in ("amd64", "x86_64"):
+        return f"mihomo-windows-amd64-compatible-{version}.zip", "mihomo.exe"
+    if sys.platform.startswith("linux") and arch in ("x86_64", "amd64"):
+        return f"mihomo-linux-amd64-compatible-{version}.gz", "mihomo"
+    if sys.platform.startswith("linux") and arch in ("aarch64", "arm64"):
+        return f"mihomo-linux-arm64-{version}.gz", "mihomo"
+    return None, None
+
+
+def ensure_mihomo_binary(
+    base_dir: Optional[Path] = None,
+    version: Optional[str] = None,
+    timeout: float = 30.0,
+) -> tuple[Optional[Path], Optional[str]]:
+    if os.environ.get("RPP_AUTO_DOWNLOAD_MIHOMO", "1").strip().lower() in ("0", "false", "no", "off"):
+        return None, "已禁用自动下载 (RPP_AUTO_DOWNLOAD_MIHOMO=0)"
+    ver = (version or os.environ.get("RPP_MIHOMO_VERSION") or DEFAULT_MIHOMO_VERSION).strip()
+    asset, bin_name = _resolve_mihomo_asset(ver)
+    if not asset or not bin_name:
+        return None, f"暂不支持自动下载当前平台 {sys.platform}/{platform.machine()} 的 mihomo"
+    target_dir = (base_dir or Path(".")).resolve() / "data" / "bin"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / bin_name
+    try:
+        if target.is_file() and target.stat().st_size > 100000:
+            if sys.platform != "win32":
+                os.chmod(target, 0o755)
+            return target.resolve(), None
+    except Exception:
+        pass
+    url = f"https://github.com/MetaCubeX/mihomo/releases/download/{ver}/{asset}"
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "ProxyPoolHub/0.1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+        if asset.endswith(".gz"):
+            payload = gzip.decompress(raw)
+        elif asset.endswith(".zip"):
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                exes = [info for info in zf.infolist() if info.filename.lower().endswith(".exe")]
+                if not exes:
+                    return None, "压缩包中未找到 mihomo.exe"
+                best = max(exes, key=lambda info: info.file_size)
+                payload = zf.read(best)
+        else:
+            return None, f"不支持的压缩格式: {asset}"
+        tmp.write_bytes(payload)
+        if sys.platform != "win32":
+            os.chmod(tmp, 0o755)
+        os.replace(tmp, target)
+        return target.resolve(), None
+    except Exception as exc:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except Exception:
+            pass
+        return None, f"自动下载 mihomo 失败: {exc}"
 
 
 def find_mihomo_binary(configured_path: str = "", base_dir: Optional[Path] = None) -> Optional[Path]:
@@ -85,6 +154,7 @@ class MihomoBridge:
         self._node_count = 0
         self._last_error: Optional[str] = None
         self._started_at: Optional[float] = None
+        self._auto_download_attempted = False
 
     @property
     def binary(self) -> Optional[Path]:
@@ -122,8 +192,16 @@ class MihomoBridge:
                 return {}
 
             b = self.binary
+            if b is None and not self._auto_download_attempted:
+                self._auto_download_attempted = True
+                dl_path, dl_err = ensure_mihomo_binary(self.base_dir)
+                if dl_path is not None:
+                    b = dl_path
+                elif dl_err:
+                    self._last_error = f"{dl_err}；请手动将 mihomo 放入 data/bin/"
+                    return {}
             if b is None:
-                self._last_error = "未找到 mihomo.exe，无法桥接加密订阅节点"
+                self._last_error = "未找到 mihomo，无法桥接加密订阅节点（可手动放入 data/bin/）"
                 return {}
             if yaml is None:
                 self._last_error = "缺少 PyYAML，无法生成 mihomo 配置"

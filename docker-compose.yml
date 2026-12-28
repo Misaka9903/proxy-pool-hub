@@ -1,24 +1,36 @@
 services:
-  residential-proxy-pool:
-    image: python:3.11-slim
+  proxy-pool-hub:
+    # 方式 A（推荐）：使用 GitHub Actions 自动构建的多架构成品镜像（内置 mihomo + pyyaml）
+    image: ghcr.io/niyouqianma/proxy-pool-hub:latest
     container_name: residential-proxy-pool
     restart: unless-stopped
-    working_dir: /app
-    command: ["sh", "/app/entrypoint.sh"]
     environment:
       - TZ=Asia/Shanghai
       - RPP_HOST=0.0.0.0
       - RPP_PORT=8765
       - RPP_GATEWAY_LISTEN_HOST=0.0.0.0
-      - PYTHONPATH=/app/data/pydeps
       - PYTHONUNBUFFERED=1
+      # 可选：控制运行时是否自动下载缺失的 mihomo（默认开启；成品镜像已内置，无需下载）
+      # - RPP_AUTO_DOWNLOAD_MIHOMO=1
+      # - RPP_MIHOMO_VERSION=v1.19.35
     volumes:
-      - ./:/app:rw
+      - ./data:/app/data:rw
+      # 可选：若想在宿主机直接编辑 sources.toml，请先复制一份到本地后再取消注释
+      # - ./sources.toml:/app/sources.toml:rw
     networks:
       docker_lan_net:
         ipv4_address: 192.168.100.70  # 替换为你的局域网空闲 IP
       proxy_internal:
         ipv4_address: 172.30.0.10  # 替换为你的内部桥接空闲 IP
+
+    # 方式 B（备选 · 零构建源码挂载模式，缺失 pyyaml / mihomo 时会自动安装/下载）：
+    # image: python:3.11-slim
+    # working_dir: /app
+    # command: ["sh", "/app/entrypoint.sh"]
+    # volumes:
+    #   - ./:/app:rw
+    # environment:
+    #   - PYTHONPATH=/app/data/pydeps
 
 networks:
   docker_lan_net:

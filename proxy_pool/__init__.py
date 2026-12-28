@@ -1,3 +1,3 @@
-"""Residential Proxy Pool - lightweight web workbench & async prober."""
+"""Proxy Pool Hub - lightweight proxy pool workbench, subscription bridge & multi-port gateway."""
 
-__version__ = "1.0.0"
+__version__ = "0.1.0"

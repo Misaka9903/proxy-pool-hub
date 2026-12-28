@@ -1,44 +1,88 @@
-# fnOS Docker 双网卡部署说明
+# Docker 部署说明（双网卡 / 多架构）
 
-本方案沿用你现有 `easy_proxies` 已验证稳定的双网卡架构：
-- **`docker_lan_net`（macvlan）**：固定 IP `<LAN_IP>`（全部外网出站与代理探测走此 IP，方便路由器 **Nikki 按源 IP 设为直连**，避免双跳和消耗节点流量）
-- **`proxy_internal`（internal bridge）**：固定 IP `<INTERNAL_IP>`（无默认网关，不影响出站路由；用于 NAS 宿主机与 其他同网桥业务容器 直连）
+本项目提供 **GHCR 多架构成品镜像**（推荐，内置 `mihomo v1.19.35` 与 `pyyaml`）以及 **源码构建 / 零构建挂载**（缺失 `mihomo` 时自动下载兜底）两种部署方式。
 
-## 一、上传目录到 fnOS
-将整个 `residential-proxy-pool` 文件夹上传到飞牛 NAS（如 `/path/to/proxy-pool-hub`）。
-- 如需**完整保留你当前已导入的 4 条订阅、8 个网关和前置代理设置**，连同 `data/pool.sqlite3` 一起上传即可。
-- **注意**：`data/pool.sqlite3` 是 WAL 模式，上传前请先关闭 Windows 上的代理池窗口，确保数据落盘完整；如果不想带旧数据，可以删掉 `data/pool.sqlite3*` 让容器启动时自动重建。
+## 方式 A：拉取 GHCR 成品镜像（推荐）
 
-## 二、构建并启动
+镜像支持 `linux/amd64`（使用 `amd64-compatible`，兼容无 AVX2 的老款 x86 CPU）与 `linux/arm64`：
+
+- `ghcr.io/niyouqianma/proxy-pool-hub:latest`
+- `ghcr.io/niyouqianma/proxy-pool-hub:0.1.0`
+
+因为当前仓库为 **Private**，首次拉取镜像前需先登录 GHCR（使用带 `read:packages` 权限的 GitHub Token）：
+
 ```bash
-cd /path/to/proxy-pool-hub
-docker compose up -d --build
+echo "<GITHUB_PAT>" | docker login ghcr.io -u niyouqianma --password-stdin
 ```
 
-> 如果构建时 NAS 无法直连 GitHub 下载 `mihomo`：
-> 1. 手动下载 `mihomo-linux-amd64-*.gz` 解压重命名为 `mihomo`
-> 2. 放到 `./data/bin/mihomo` 并 `chmod +x ./data/bin/mihomo`
-> 3. 注释掉 `Dockerfile` 里下载 mihomo 的 `RUN curl ...` 那一段后再构建即可（代码会自动识别 `/app/data/bin/mihomo`）。
+然后使用仓库里的 `docker-compose.yml`（请将示例 IP 改为你实际空闲 IP）启动：
 
-## 三、路由器 Nikki 配置
-在路由器 Nikki（OpenWrt / Mihomo 透明代理）里，将 **`<LAN_IP>`** 加入**源 IP 直连 / 绕过透明代理**列表。
-- 之后容器内的公开池采集与节点探测就会直接走本地宽带出口（不影响 `<NAS_HOST_IP>` 和其他容器）。
-- 如果某条 GitHub 源/订阅被屏蔽，就在网页右上角「**前置代理**」里继续用 指定某条可用订阅 拉取即可（不影响其他探测流量）。
+```bash
+docker compose pull
+docker compose up -d
+```
 
-## 四、各端访问地址
+升级只需：
+
+```bash
+docker compose pull && docker compose up -d
+```
+
+> **数据持久化**：只需挂载 `./data:/app/data:rw`（保存 SQLite 数据库、自动导出、Mihomo 配置与可选二进制）。如希望在宿主机直接改 `sources.toml`，请先放一份 `sources.toml` 文件再取消 `docker-compose.yml` 中对应挂载行的注释。
+
+---
+
+## 方式 B：本地源码构建或零构建挂载
+
+### B1. 本地构建（自动内置 `mihomo` + `pyyaml`）
+
+```bash
+cd /path/to/proxy-pool-hub
+docker build -t proxy-pool-hub:local .
+```
+
+### B2. 零构建挂载（`python:3.11-slim` + `entrypoint.sh`）
+
+将 `docker-compose.yml` 切换为注释中「方式 B」的配置：启动时会自动检查并安装 `pyyaml` 到 `/app/data/pydeps`，若 `/usr/local/bin/mihomo` 和 `/app/data/bin/mihomo` 均不存在，会尝试从官方 Release 自动下载对应架构的 `mihomo`（可通过 `RPP_AUTO_DOWNLOAD_MIHOMO=0` 关闭）。
+
+> 若目标机器无法直连 GitHub 下载 `mihomo`，可手动将对应平台二进制放入 `./data/bin/mihomo` 并执行 `chmod +x ./data/bin/mihomo`。
+
+---
+
+## 双网卡架构说明（绕过路由器透明代理）
+
+若宿主机所在路由器开启了透明代理（如 Nikki / OpenClash），推荐使用双网卡架构避免节点探测双跳：
+
+- **`docker_lan_net`（macvlan）**：固定 IP `<LAN_IP>`（全部外网出站与代理探测走此 IP，方便路由器按源 IP 设为直连）
+- **`proxy_internal`（internal bridge）**：固定 IP `<INTERNAL_IP>`（无默认网关，不影响出站路由；供 NAS 宿主机与同网桥业务容器直连）
+
+### 各端访问地址
+
 - **局域网电脑 / 其他 macvlan 容器**：
   - 网页工作台：`http://<LAN_IP>:8765`
-  - 代理网关：`http://<LAN_IP>:18080` ~ `18087`（同样支持 `socks5://`）
+  - 代理网关：`http://<LAN_IP>:18080` ~ `18087`（同时支持 `http://` 与 `socks5://`）
 - **NAS 宿主机 / 已加入 `proxy_internal` 的 bridge 容器**：
-  - 网页工作台：`http://<INTERNAL_IP>:8765`
-  - 代理网关：`http://<INTERNAL_IP>:18080` ~ `18087`
+  - 网页工作台：`http://<INTERNAL_IP>:8765` 或 `http://residential-proxy-pool:8765`
+  - 代理网关：`http://<INTERNAL_IP>:18080` ~ `18087` 或 `http://residential-proxy-pool:18080` ~ `18087`
 
-*(提示：局域网内打开 `http://<LAN_IP>:8765` 时，网关卡片上的「复制 HTTP / 复制 SOCKS5」会自动使用 `<LAN_IP>`，不会复制成 `0.0.0.0`。)*
+*(提示：网关卡片会动态探测容器网卡并同时展示「局域网 / 内网 / 容器名」三行复制按钮，不会复制成 `0.0.0.0`。)*
 
-## 五、确认 `<LAN_IP>` 和 `<INTERNAL_IP>` 未被占用
-部署前如想再确认一次 IP 空闲：
+### 环境变量
+
+| 变量名 | 默认值 | 说明 |
+|---|---|---|
+| `RPP_HOST` | `0.0.0.0` | Web 管理端监听地址 |
+| `RPP_PORT` | `8765` | Web 管理端端口 |
+| `RPP_GATEWAY_LISTEN_HOST` | 沿用网关配置 | Docker 中建议设为 `0.0.0.0` |
+| `RPP_AUTO_DOWNLOAD_MIHOMO` | `1` | 缺失 `mihomo` 时是否自动从官方 Release 下载（`0` 关闭） |
+| `RPP_MIHOMO_VERSION` | `v1.19.35` | 自动下载时使用的 `mihomo` 版本 |
+| `RPP_LAN_IP` / `RPP_INTERNAL_IP` / `RPP_CONTAINER_NAME` | 自动探测 | 可选：显式覆盖卡片显示的三类复制地址 |
+
+### 确认 IP 空闲
+
+部署前建议检查静态 IP 未被占用且避开路由器 DHCP 池：
+
 ```bash
 docker network inspect docker_lan_net proxy_internal | grep -E "Name|IPv4Address"
 ping -c 1 -W 1 <LAN_IP>
 ```
-同时在路由器 DHCP 设置里确认 `<LAN_IP>` 不在动态分配池内（或在 DHCP 里做静态保留）。
