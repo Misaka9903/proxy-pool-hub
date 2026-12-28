@@ -1,0 +1,643 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>住宅代理池 · Residential Proxy Pool</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <div class="brand-badge">RP</div>
+          <div class="brand-text">
+            <h1>住宅代理池</h1>
+            <p>Residential Proxy Pool · 公开池 / 订阅解析 / 多端口出口</p>
+          </div>
+        </div>
+        <nav class="nav-tabs" role="tablist">
+          <button class="nav-tab is-active" data-tab="pool" type="button">代理池</button>
+          <button class="nav-tab" data-tab="gateways" type="button">出口网关 <span class="tab-badge" id="tab-badge-gw">0</span></button>
+          <button class="nav-tab" data-tab="subscriptions" type="button">订阅管理 <span class="tab-badge" id="tab-badge-sub">0</span></button>
+        </nav>
+      </div>
+      <div class="topbar-actions">
+        <button class="btn-fp" id="btn-fetch-proxy" type="button" title="点击配置拉取来源/订阅专用的前置代理（不影响系统全局或出口网关）">前置: 直连</button>
+        <span class="status-pill" id="top-status-pill">
+          <span class="dot"></span>
+          <span id="top-status-text">空闲</span>
+        </span>
+        <button class="btn-text" id="btn-refresh" type="button">刷新</button>
+        <button class="btn-text" id="btn-theme" type="button">深色模式</button>
+      </div>
+    </header>
+
+    <!-- Main 3-column Workspace -->
+    <div class="workspace">
+      <!-- Left: Source Management -->
+      <aside class="panel panel-left">
+        <div class="panel-header">
+          <h2>来源管理</h2>
+          <span class="muted-small" id="sources-summary">0 个来源 · 0 个可采集</span>
+        </div>
+        <p class="panel-desc">
+          仅采集已启用且通过校验的来源；与后台调度共用 <code>sources.toml</code>。
+        </p>
+        <div class="notice-banner" id="sources-notice">
+          正在加载来源配置…
+        </div>
+        <div class="sources-list" id="sources-list"></div>
+        <div class="panel-footer-links">
+          <button class="link-btn" id="btn-edit-toml" type="button">编辑 sources.toml</button>
+          <button class="link-btn" id="btn-open-data" type="button">打开数据目录</button>
+        </div>
+      </aside>
+
+      <!-- Center: Multi-tab View -->
+      <main class="panel-center">
+        <!-- TAB 1: Pool Overview -->
+        <div class="tab-view" id="view-pool">
+          <section class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-value" id="kpi-valid">0</div>
+              <div class="kpi-label">可用代理</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-value kpi-blue" id="kpi-residential">0</div>
+              <div class="kpi-label">住宅/ISP出口</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-value" id="kpi-pending">0</div>
+              <div class="kpi-label">待验证</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-value" id="kpi-expired">0</div>
+              <div class="kpi-label">已过期</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-value" id="kpi-failed">0</div>
+              <div class="kpi-label">已失效</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-value" id="kpi-latency">—</div>
+              <div class="kpi-label">平均延迟</div>
+            </div>
+          </section>
+
+          <section class="toolbar-card">
+            <div class="action-row">
+              <div class="action-left">
+                <button class="btn btn-primary" id="btn-run-pipeline" type="button">运行自动流水线</button>
+                <button class="btn" id="btn-verify-selected" type="button">验证选中</button>
+                <button class="btn" id="btn-copy-selected" type="button" title="将勾选的多条节点按行复制到剪贴板">复制选中</button>
+                <button class="btn" id="btn-verify-all" type="button">验证全部</button>
+                <button class="btn btn-danger-outline" id="btn-clear-failed" type="button" title="清理已失效节点（默认仅清理公开池，保护订阅节点）">清理失效</button>
+                <button class="btn" id="btn-open-export" type="button">导出</button>
+              </div>
+              <button class="btn btn-danger-outline" id="btn-cancel" type="button" disabled>取消任务</button>
+            </div>
+
+            <div class="scheduler-row">
+              <div class="scheduler-info">
+                <span class="sched-dot" id="sched-dot"></span>
+                <div>
+                  <div class="sched-title" id="sched-title">定时调度：已停止</div>
+                  <div class="sched-sub" id="sched-sub">启动后按固定周期自动采集、探测、清理过期项并自动导出；内置防重入锁避免轮次重叠。</div>
+                </div>
+              </div>
+              <div class="scheduler-controls">
+                <select class="select select-compact" id="sched-interval" title="调度周期">
+                  <option value="5">每 5 分钟</option>
+                  <option value="10">每 10 分钟</option>
+                  <option value="15" selected>每 15 分钟</option>
+                  <option value="30">每 30 分钟</option>
+                  <option value="60">每 60 分钟</option>
+                </select>
+                <button class="btn" id="btn-sched-start" type="button">启动调度</button>
+                <button class="btn" id="btn-sched-stop" type="button" disabled>停止调度</button>
+              </div>
+            </div>
+
+            <div class="progress-wrap" id="progress-wrap">
+              <div class="progress-meta">
+                <span id="progress-text">当前空闲 · 等待任务</span>
+                <span id="progress-pct"></span>
+              </div>
+              <div class="progress-bar">
+                <div class="progress-fill" id="progress-fill" style="width: 0%"></div>
+              </div>
+              <div class="lane-progress-sub" id="sub-lane-progress" hidden>
+                <div class="progress-meta">
+                  <span id="sub-progress-text">订阅队列空闲</span>
+                  <span style="display:inline-flex;align-items:center;gap:8px">
+                    <span id="sub-progress-pct"></span>
+                    <button class="btn-text" style="color:var(--danger);padding:0 4px;font-size:11px" id="btn-cancel-sub" type="button">取消订阅测速</button>
+                  </span>
+                </div>
+                <div class="progress-bar">
+                  <div class="progress-fill is-sub" id="sub-progress-fill" style="width: 0%"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 一键分类按钮条（按全部/公开池/每条订阅动态生成 + 按协议 + 按地区一键切换） -->
+            <div class="chip-bar-wrap">
+              <div class="chip-row" id="chip-bar-sources"></div>
+              <div class="chip-row" id="chip-bar-protocols"></div>
+              <div class="chip-row" id="chip-bar-countries"></div>
+            </div>
+
+            <div class="filter-row">
+              <input class="input search-input" id="filter-q" type="search" placeholder="搜索 IP、节点名、端口、来源、出口或备注…" />
+              <select class="select" id="filter-origin" hidden>
+                <option value="">全部类型</option>
+                <option value="public">公开代理池</option>
+                <option value="subscription">订阅节点</option>
+              </select>
+              <select class="select" id="filter-protocol" hidden>
+                <option value="">全部协议</option>
+                <option value="http">HTTP</option>
+                <option value="https">HTTPS</option>
+                <option value="socks5">SOCKS5</option>
+                <option value="socks4">SOCKS4</option>
+                <option value="vmess">VMESS</option>
+                <option value="vless">VLESS</option>
+                <option value="trojan">TROJAN</option>
+                <option value="ss">SS</option>
+                <option value="hysteria2">HYSTERIA2</option>
+                <option value="tuic">TUIC</option>
+                <option value="anytls">ANYTLS</option>
+              </select>
+              <select class="select" id="filter-status">
+                <option value="">全部状态</option>
+                <option value="valid">可用</option>
+                <option value="pending">待验证</option>
+                <option value="expired">已过期</option>
+                <option value="failed">已失效</option>
+              </select>
+              <select class="select" id="filter-anonymity">
+                <option value="">全部匿名度</option>
+                <option value="elite">高匿</option>
+                <option value="anonymous">匿名</option>
+                <option value="transparent">透明</option>
+                <option value="unknown">未知</option>
+              </select>
+              <select class="select" id="filter-residential">
+                <option value="">全部出口属性</option>
+                <option value="residential_any">住宅/ISP/移动</option>
+                <option value="isp">ISP</option>
+                <option value="mobile">移动网络</option>
+                <option value="datacenter">机房</option>
+                <option value="unknown">未识别</option>
+              </select>
+              <select class="select" id="filter-source" hidden>
+                <option value="">全部来源</option>
+              </select>
+              <select class="select" id="filter-country" hidden>
+                <option value="">全部地区</option>
+              </select>
+              <button class="btn" id="btn-reset-filters" type="button">重置</button>
+              <span class="muted-small" id="table-count">显示 0 / 0 条</span>
+            </div>
+          </section>
+
+          <section class="table-card">
+            <div class="table-scroll" id="table-scroll">
+              <table class="proxy-table" id="proxy-table">
+                <thead>
+                  <tr>
+                    <th class="col-check" data-col="check"><input type="checkbox" id="check-all" /></th>
+                    <th data-col="addr" class="resizable">代理地址 / 节点</th>
+                    <th data-col="proto" class="resizable">协议</th>
+                    <th data-col="status" class="resizable">状态</th>
+                    <th data-col="latency" class="resizable">延迟</th>
+                    <th data-col="anon" class="resizable">匿名度</th>
+                    <th data-col="res" class="resizable">出口属性</th>
+                    <th data-col="exit" class="resizable">地区 / 出口 IP</th>
+                    <th data-col="source" class="resizable">来源</th>
+                    <th data-col="actions" class="resizable">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="proxy-tbody"></tbody>
+              </table>
+              <div class="empty-state" id="table-empty">
+                <div class="spinner" id="table-spinner" hidden></div>
+                <div class="empty-title" id="empty-title">暂无代理数据</div>
+                <div class="empty-desc" id="empty-desc">点击上方「运行自动流水线」开始从已启用来源采集并验证代理。</div>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <!-- TAB 2: Multi-port Local Gateways -->
+        <div class="tab-view" id="view-gateways" hidden>
+          <section class="toolbar-card">
+            <div class="action-row">
+              <div>
+                <h2 class="section-title">本地多端口出口网关</h2>
+                <div class="sched-sub">每个端口同时自动识别 <code>HTTP/HTTPS (CONNECT)</code> 和 <code>SOCKS5</code> 入站，后端可无缝调度公开池与加密订阅节点。</div>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center">
+                <button class="btn" id="btn-open-ip-logs" type="button">IP 变更记录</button>
+                <button class="btn btn-primary" id="btn-add-gateway" type="button">+ 新增出口端口</button>
+              </div>
+            </div>
+            <div class="sidecar-bar" id="gw-mihomo-bar">
+              <div>
+                <span class="sched-dot" id="mihomo-dot"></span>
+                <strong id="mihomo-title">Mihomo 边车：检测中…</strong>
+                <span class="muted-small" id="mihomo-meta"></span>
+              </div>
+              <button class="btn" id="btn-restart-mihomo" type="button">重载边车</button>
+            </div>
+          </section>
+
+          <section class="card-grid" id="gateways-grid"></section>
+        </div>
+
+        <!-- TAB 3: Subscriptions -->
+        <div class="tab-view" id="view-subscriptions" hidden>
+          <section class="toolbar-card">
+            <div class="action-row">
+              <div>
+                <h2 class="section-title">订阅解析与导入</h2>
+                <div class="sched-sub">支持 Clash / Mihomo YAML、Base64 通用订阅、<code>vmess://</code>、<code>vless://</code>、<code>trojan://</code>、<code>ss://</code>、<code>hysteria2://</code>、<code>tuic://</code>、<code>anytls://</code> 及标准 HTTP/SOCKS5 列表。</div>
+              </div>
+              <div class="sidecar-pill" id="sub-mihomo-pill">Mihomo 检测中</div>
+            </div>
+
+            <div class="sub-form">
+              <div class="sub-form-row">
+                <input class="input" id="sub-name" placeholder="订阅名称（批量导入可留空，自动按域名命名）" />
+                <input class="input sub-url-input" id="sub-url" placeholder="单条订阅 URL（如有多条订阅请直接每行一条粘贴到下方文本框）" />
+              </div>
+              <textarea class="sub-textarea" id="sub-content" placeholder="支持一次粘贴多条订阅 URL（每行一条），或直接粘贴 Clash YAML、Base64 文本、逐行节点链接（vmess:// / vless:// / trojan:// / ss:// / hy2:// / socks5://）…"></textarea>
+              <div class="action-row">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="sub-auto-probe" checked />
+                  <span>导入后立即测速与识别出口 IP / 地区 / ISP</span>
+                </label>
+                <button class="btn btn-primary" id="btn-import-sub" type="button">解析并导入</button>
+              </div>
+            </div>
+          </section>
+
+          <section class="toolbar-card sub-sched-card">
+            <div class="sub-sched-row">
+              <div class="sub-sched-info">
+                <div class="sched-title">订阅自动维护</div>
+                <div class="sched-sub" id="sub-sched-status">参考 Clash / v2rayN：定期自动测速全部订阅节点连通性，并按小时自动拉取更新在线订阅。</div>
+              </div>
+              <div class="sub-sched-controls">
+                <label class="sub-sched-field">
+                  <span>测速</span>
+                  <select class="select select-compact" id="sub-sched-probe" title="自动测速全部订阅节点间隔">
+                    <option value="0">关闭</option>
+                    <option value="10">每 10 分钟</option>
+                    <option value="30">每 30 分钟</option>
+                    <option value="60" selected>每 60 分钟</option>
+                    <option value="120">每 120 分钟</option>
+                    <option value="360">每 360 分钟</option>
+                  </select>
+                </label>
+                <label class="sub-sched-field">
+                  <span>更新</span>
+                  <select class="select select-compact" id="sub-sched-update" title="自动更新全部在线订阅间隔">
+                    <option value="0">关闭</option>
+                    <option value="6">每 6 小时</option>
+                    <option value="12">每 12 小时</option>
+                    <option value="24" selected>每 24 小时</option>
+                    <option value="48">每 48 小时</option>
+                  </select>
+                </label>
+                <button class="btn btn-primary" id="btn-save-sub-sched" type="button">保存设置</button>
+                <button class="btn" id="btn-sub-probe-all" type="button">立即测速全部订阅</button>
+                <button class="btn" id="btn-sub-refresh-all" type="button">立即更新全部订阅</button>
+              </div>
+            </div>
+          </section>
+
+          <section class="table-card sub-list-card">
+            <div class="sub-list-header">已保存订阅</div>
+            <div class="sub-list-body" id="subscriptions-list"></div>
+          </section>
+        </div>
+      </main>
+
+      <!-- Right: Proxy Detail + Live Logs -->
+      <aside class="panel panel-right">
+        <div class="detail-pane">
+          <div class="panel-header">
+            <h2>代理详情</h2>
+            <div class="detail-head-actions">
+              <button class="btn-text" id="btn-test-detail" type="button" disabled>测试</button>
+              <button class="btn-text" id="btn-set-exit" type="button" disabled style="color:var(--primary)" title="为当前节点一键创建固定对外出口端口（Pinned 锁定），并在「出口网关」中显示">设为出口</button>
+            </div>
+          </div>
+          <div class="detail-body" id="detail-body">
+            <div class="detail-empty">
+              <div class="detail-empty-icon">RP</div>
+              <div class="empty-title">选择一条代理</div>
+              <div class="empty-desc">在中间表格中点击任意一行，查看完整字段、出口归属、ASN 与验证历史。</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="log-pane">
+          <div class="panel-header">
+            <h2>实时日志</h2>
+            <div class="log-tools">
+              <label class="checkbox-label">
+                <input type="checkbox" id="log-autoscroll" checked />
+                <span>自动滚动</span>
+              </label>
+              <button class="btn-text" id="btn-clear-logs" type="button">清空</button>
+            </div>
+          </div>
+          <div class="log-box" id="log-box"></div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- Bottom Status Bar -->
+    <footer class="statusbar">
+      <div id="footer-left">空闲 · 准备就绪</div>
+      <div class="footer-right">
+        <span id="footer-db">数据库 —</span>
+        <span id="footer-time">当前时间 —</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Export Modal -->
+  <div class="modal-backdrop" id="export-modal" hidden>
+    <div class="modal">
+      <div class="modal-header">
+        <h3>导出代理列表</h3>
+        <button class="btn-text" data-close-modal="export-modal" type="button">关闭</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-group">
+          <label>导出范围</label>
+          <select class="select" id="export-scope">
+            <option value="valid">仅导出可用代理 (valid)</option>
+            <option value="filtered">导出当前筛选条件匹配的代理</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>导出格式</label>
+          <select class="select" id="export-format">
+            <option value="txt">TXT（每行 scheme://ip:port）</option>
+            <option value="json">JSON（含完整元数据与延迟）</option>
+            <option value="csv">CSV（可用 Excel 直接打开）</option>
+          </select>
+        </div>
+        <p class="muted-small">每轮流水线完成后也会自动同步一份可用代理到 <code>data/exports/</code> 目录。</p>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" data-close-modal="export-modal" type="button">取消</button>
+        <button class="btn btn-primary" id="btn-do-export" type="button">立即下载</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Gateway Add/Edit Modal -->
+  <div class="modal-backdrop" id="gw-modal" hidden>
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3 id="gw-modal-title">新增出口端口</h3>
+        <button class="btn-text" data-close-modal="gw-modal" type="button">关闭</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="gw-id" />
+        <p class="muted-small" style="margin:0">所有出口网关均支持<b>热生效</b>：新增、修改、停止或删除端口<b>无需重启服务</b>，保存后立刻监听。</p>
+        <div class="form-grid-2">
+          <div class="form-group">
+            <label>端口名称</label>
+            <input class="input" id="gw-name" placeholder="如：公开池 · 日本 / 欧洲住宅" />
+          </div>
+          <div class="form-group">
+            <label>监听端口 (1024~65535)</label>
+            <input class="input" id="gw-port" type="number" min="1024" max="65535" placeholder="18088" />
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-group">
+            <label>监听地址（Docker 环境自动全网卡 0.0.0.0）</label>
+            <input class="input" id="gw-host" value="0.0.0.0" />
+          </div>
+          <div class="form-group">
+            <label>调度模式</label>
+            <select class="select" id="gw-mode">
+              <option value="rotate">轮换 (Rotate)</option>
+              <option value="fastest">最低延迟优先 (Fastest)</option>
+              <option value="sticky">粘性固定/自动切换 (Sticky)</option>
+              <option value="session">按会话粘性 (Session · 1会话=1IP)</option>
+              <option value="pinned">锁定指定节点 (Pinned)</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-group">
+            <label>来源类型</label>
+            <select class="select" id="gw-origin">
+              <option value="public">仅公开代理池（不含订阅）</option>
+              <option value="subscription">仅订阅节点</option>
+              <option value="all">全部（公开池 + 订阅）</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>匿名度</label>
+            <select class="select" id="gw-anon">
+              <option value="">不限</option>
+              <option value="elite">高匿 (Elite)</option>
+              <option value="anonymous">匿名 (Anonymous)</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-group">
+            <label>住宅/ISP 属性</label>
+            <select class="select" id="gw-res">
+              <option value="">不限</option>
+              <option value="residential_any">住宅 / ISP / 移动</option>
+              <option value="isp">仅 ISP</option>
+              <option value="mobile">仅移动</option>
+              <option value="datacenter">仅机房</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>最大延迟 (ms，0 不限)</label>
+            <input class="input" id="gw-maxlat" type="number" min="0" value="0" />
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label>协议筛选（点击变绿选中，不选 = 不限）</label>
+          <div class="picker-chips" id="gw-proto-chips"></div>
+          <input class="input" id="gw-proto" hidden />
+        </div>
+
+        <div class="form-group">
+          <div class="picker-label-row">
+            <label>国家 / 地区（点击变绿选中，再点取消）</label>
+            <button class="link-btn" id="btn-gw-toggle-all-countries" type="button" style="font-size:11.5px;padding:0">显示全部国家</button>
+          </div>
+          <div class="picker-chips" id="gw-region-presets">
+            <button class="chip-btn" type="button" data-gw-region="apac">亚太</button>
+            <button class="chip-btn" type="button" data-gw-region="eu">欧洲</button>
+            <button class="chip-btn" type="button" data-gw-region="amer">北美/拉美</button>
+            <button class="chip-btn" type="button" data-gw-region="na">仅北美</button>
+            <button class="chip-btn" type="button" data-gw-region="mea">中东/非洲</button>
+            <button class="chip-btn" type="button" data-gw-region="clear">清空地区</button>
+          </div>
+          <div class="picker-chips picker-scroll" id="gw-country-chips"></div>
+          <input class="input" id="gw-country" hidden />
+        </div>
+
+        <div class="form-group">
+          <label>指定来源（点击变绿选中，不选 = 不限）</label>
+          <div class="picker-chips picker-scroll" id="gw-source-chips"></div>
+          <input class="input" id="gw-source" hidden />
+        </div>
+
+        <div class="form-grid-2">
+          <div class="form-group">
+            <label>定时换 IP（分钟，0=不自动换）</label>
+            <input class="input" id="gw-rotmin" type="number" min="0" max="1440" value="0" placeholder="如：5 / 10 / 30" />
+          </div>
+          <div class="form-group">
+            <label>失败自动重试次数</label>
+            <input class="input" id="gw-retries" type="number" min="1" max="8" value="3" />
+          </div>
+        </div>
+        <div class="form-group">
+          <div class="picker-label-row">
+            <label>指定单个节点（点击变绿选中，自动切换为「锁定指定节点 Pinned」）</label>
+            <button class="link-btn" id="btn-gw-clear-pin" type="button" style="font-size:11.5px;padding:0">取消锁定</button>
+          </div>
+          <div class="picker-chips" id="gw-pin-group-chips"></div>
+          <input class="input" id="gw-pin-search" type="search" placeholder="搜索节点名 / IP / 国家代码 / ID…" />
+          <div class="picker-chips picker-scroll" id="gw-pin-node-chips" style="max-height:175px"></div>
+          <div style="display:flex;align-items:center;gap:8px;margin-top:2px">
+            <span class="muted-small" id="gw-pin-selected-label">未锁定节点（按上方筛选条件轮换/调度）</span>
+            <input class="input" id="gw-pinned" type="number" min="1" placeholder="或手填ID" style="width:104px;height:26px;font-size:11.5px;margin-left:auto" />
+          </div>
+        </div>
+        <div class="form-error" id="gw-error" hidden></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" data-close-modal="gw-modal" type="button">取消</button>
+        <button class="btn btn-primary" id="btn-save-gw" type="button">保存并应用</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Fetch Proxy Modal -->
+  <div class="modal-backdrop" id="fp-modal" hidden>
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3>拉取前置代理设置（仅用于拉取来源与订阅）</h3>
+        <button class="btn-text" data-close-modal="fp-modal" type="button">关闭</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted-small" style="margin:0">只对「拉取公开代理来源」和「拉取其他订阅链接」生效；<b>不影响系统全局代理、不影响节点探测、也不影响出口网关</b>。</p>
+        <div class="form-group">
+          <label>前置代理模式（点击变绿选中）</label>
+          <div class="picker-chips" id="fp-mode-chips">
+            <button class="chip-btn" type="button" data-fp-mode="direct">直连（不用前置）</button>
+            <button class="chip-btn" type="button" data-fp-mode="sub_pick">使用订阅节点</button>
+            <button class="chip-btn" type="button" data-fp-mode="custom">自定义代理地址</button>
+          </div>
+        </div>
+
+        <div class="form-group" id="fp-sub-group" hidden>
+          <label>第 1 步：选择订阅（用于筛选下面的节点）</label>
+          <div class="picker-chips" id="fp-sub-chips"></div>
+        </div>
+
+        <div class="form-group" id="fp-node-group" hidden>
+          <label id="fp-node-label">第 2 步：选择节点（自动选最快，或锁定单个节点）</label>
+          <div class="picker-chips picker-scroll" id="fp-node-chips"></div>
+        </div>
+
+        <div class="form-group" id="fp-custom-group" hidden>
+          <label>自定义前置代理地址</label>
+          <input class="input" id="fp-custom-url" placeholder="例如：http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" />
+        </div>
+
+        <div class="form-group">
+          <label>生效范围</label>
+          <div style="display:flex;gap:16px;flex-wrap:wrap">
+            <label class="checkbox-label">
+              <input type="checkbox" id="fp-apply-sources" checked />
+              <span>用于拉取公开代理来源（GitHub / 公开 API）</span>
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="fp-apply-subs" checked />
+              <span>用于拉取其他订阅链接</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="detail-last-banner ok" id="fp-test-banner" hidden style="margin:0"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" id="btn-test-fp" type="button">测试前置代理</button>
+        <button class="btn" data-close-modal="fp-modal" type="button">取消</button>
+        <button class="btn btn-primary" id="btn-save-fp" type="button">保存并应用</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- IP Change Logs Modal -->
+  <div class="modal-backdrop" id="iplogs-modal" hidden>
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3 id="iplogs-title">出口 IP 变更记录</h3>
+        <button class="btn-text" data-close-modal="iplogs-modal" type="button">关闭</button>
+      </div>
+      <div class="modal-body" style="padding-top:8px">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
+          <span class="muted-small">记录手动换 IP、定时/过期切换、故障切换与实测更新；默认已开启防回环/防私网 SSRF 目标拦截。</span>
+          <div style="display:flex;gap:6px">
+            <button class="btn" id="btn-refresh-iplogs" type="button">刷新</button>
+            <button class="btn btn-danger-outline" id="btn-clear-iplogs" type="button">清空记录</button>
+          </div>
+        </div>
+        <div id="iplogs-body" style="max-height:420px;overflow-y:auto;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface-alt)"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" data-close-modal="iplogs-modal" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- TOML Editor Modal -->
+  <div class="modal-backdrop" id="toml-modal" hidden>
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3>编辑 sources.toml</h3>
+        <button class="btn-text" data-close-modal="toml-modal" type="button">关闭</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted-small" id="toml-path-label"></p>
+        <textarea class="toml-editor" id="toml-editor" spellcheck="false"></textarea>
+        <div class="form-error" id="toml-error" hidden></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" id="btn-open-toml-os" type="button">用系统编辑器打开</button>
+        <button class="btn" data-close-modal="toml-modal" type="button">取消</button>
+        <button class="btn btn-primary" id="btn-save-toml" type="button">保存并重载</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

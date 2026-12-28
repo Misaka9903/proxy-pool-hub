@@ -1,0 +1,381 @@
+# 住宅代理池 · 统一来源与运行配置
+# 界面左侧「来源管理」与后台调度器共用此文件，修改后自动生效或点击「保存并重载」。
+
+[app]
+host = "127.0.0.1"
+port = 8765
+db_path = "data/pool.sqlite3"
+export_dir = "data/exports"
+auto_start_scheduler = false
+interval_minutes = 15
+concurrency = 60
+timeout_seconds = 6.0
+connect_timeout_seconds = 4.0
+valid_ttl_minutes = 45
+max_fail_before_remove = 5
+auto_export_on_finish = true
+enrich_ip_info = true
+# 双重校验：第 1 关走 ip-api.com（防 httpbin 伪造蜜罐，且探测时直接拿到地区/ISP/机房属性）；
+# 第 2 关走严格 TLS 校验的真实 HTTPS CONNECT 隧道到 Cloudflare（拦截 MITM 假节点）。
+probe_url = "http://ip-api.com/json/?fields=status,query,countryCode,country,regionName,city,isp,org,as,mobile,proxy,hosting"
+fallback_probe_url = "http://api.ipify.org?format=json"
+dual_check_enabled = true
+https_check_url = "https://www.cloudflare.com/cdn-cgi/trace"
+# 对通过双重校验的节点再做一次非阻塞式匿名度识别（超时/429 不判失败）
+check_anonymity = true
+anonymity_check_url = "http://httpbin.org/get?show_env=1"
+# 可选：全局上限，0 表示不限
+max_probe_per_round = 2000
+
+# ==============================================================================
+# 一、已启用的免费公开代理源（开箱即采）
+# 注意：免费公开代理多数为机房 IP 且存活率较低，请勿用于传递敏感账号/密码。
+# ==============================================================================
+
+[[sources]]
+id = "monosans-public-proxies"
+name = "Monosans Proxy List (JSON)"
+type = "json"
+url = "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies.json"
+enabled = true
+compliance_verified = true
+terms_url = "https://github.com/monosans/proxy-list"
+min_interval_seconds = 1800
+max_requests_per_round = 1
+max_per_source = 350
+notes = "每小时重测，含 exit_ip / ASN / 地理位置元数据"
+
+[[sources]]
+id = "proxifly-free-proxies"
+name = "Proxifly Free Proxy List (JSON)"
+type = "json"
+url = "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/all/data.json"
+enabled = true
+compliance_verified = true
+terms_url = "https://github.com/proxifly/free-proxy-list"
+min_interval_seconds = 300
+max_requests_per_round = 1
+max_per_source = 300
+notes = "约每 5 分钟更新，含协议 / 匿名度 / 国家城市元数据"
+
+[[sources]]
+id = "proxygenerator1-http"
+name = "ProxyGenerator Stable HTTP"
+type = "text"
+default_protocol = "http"
+url = "https://raw.githubusercontent.com/proxygenerator1/ProxyGenerator/main/Stable/http.txt"
+enabled = true
+compliance_verified = true
+terms_url = "https://github.com/proxygenerator1/ProxyGenerator"
+min_interval_seconds = 900
+max_requests_per_round = 1
+max_per_source = 200
+notes = "深度验证过的 HTTP 稳定池"
+
+[[sources]]
+id = "proxygenerator1-socks5"
+name = "ProxyGenerator Stable SOCKS5"
+type = "text"
+default_protocol = "socks5"
+url = "https://raw.githubusercontent.com/proxygenerator1/ProxyGenerator/main/Stable/socks5.txt"
+enabled = true
+compliance_verified = true
+terms_url = "https://github.com/proxygenerator1/ProxyGenerator"
+min_interval_seconds = 900
+max_requests_per_round = 1
+max_per_source = 150
+notes = "深度验证过的 SOCKS5 稳定池"
+
+[[sources]]
+id = "iplocate-all-proxies"
+name = "IPLocate Free Proxy List"
+type = "text"
+default_protocol = "http"
+url = "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/all-proxies.txt"
+enabled = true
+compliance_verified = true
+terms_url = "https://github.com/iplocate/free-proxy-list"
+min_interval_seconds = 1800
+max_requests_per_round = 1
+max_per_source = 250
+notes = "每 30 分钟更新，自带 scheme://ip:port 前缀"
+
+[[sources]]
+id = "proxyscrape-v4"
+name = "ProxyScrape v4 Free List"
+type = "text"
+default_protocol = "http"
+url = "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=protocolipport&format=text"
+enabled = true
+compliance_verified = true
+terms_url = "https://proxyscrape.com/free-proxy-list"
+min_interval_seconds = 600
+max_requests_per_round = 1
+max_per_source = 250
+notes = "官方 v4 公开 API，自带 protocol://ip:port 前缀"
+
+[[sources]]
+id = "geonode-api"
+name = "GeoNode Free Proxy API"
+type = "json"
+url = "https://proxylist.geonode.com/api/proxy-list?limit=200&page=1&sort_by=lastChecked&sort_type=desc"
+enabled = true
+compliance_verified = true
+terms_url = "https://geonode.com/free-proxy-list"
+min_interval_seconds = 900
+max_requests_per_round = 1
+max_per_source = 200
+notes = "按最近检测时间倒序拉取，含 protocols / ASN / 匿名度字段"
+
+[[sources]]
+id = "vakhov-http"
+name = "Vakhov Fresh HTTP"
+type = "text"
+default_protocol = "http"
+url = "https://raw.githubusercontent.com/vakhov/fresh-proxy-list/master/http.txt"
+enabled = true
+compliance_verified = true
+terms_url = "https://github.com/vakhov/fresh-proxy-list"
+min_interval_seconds = 1800
+max_requests_per_round = 1
+max_per_source = 150
+notes = "fresh-proxy-list 定期更新的 HTTP 列表"
+
+[[sources]]
+id = "vakhov-socks5"
+name = "Vakhov Fresh SOCKS5"
+type = "text"
+default_protocol = "socks5"
+url = "https://raw.githubusercontent.com/vakhov/fresh-proxy-list/master/socks5.txt"
+enabled = true
+compliance_verified = true
+terms_url = "https://github.com/vakhov/fresh-proxy-list"
+min_interval_seconds = 1800
+max_requests_per_round = 1
+max_per_source = 150
+notes = "fresh-proxy-list 定期更新的 SOCKS5 列表"
+
+[[sources]]
+id = "roosterkid-socks5"
+name = "Roosterkid OpenProxy SOCKS5"
+type = "text"
+default_protocol = "socks5"
+url = "https://raw.githubusercontent.com/roosterkid/openproxylist/main/SOCKS5_RAW.txt"
+enabled = true
+compliance_verified = true
+terms_url = "https://github.com/roosterkid/openproxylist"
+min_interval_seconds = 1800
+max_requests_per_round = 1
+max_per_source = 150
+notes = "精简去噪的 SOCKS5 公开列表"
+
+[[sources]]
+id = "roosterkid-https"
+name = "Roosterkid OpenProxy HTTPS"
+type = "text"
+default_protocol = "https"
+url = "https://raw.githubusercontent.com/roosterkid/openproxylist/main/HTTPS_RAW.txt"
+enabled = true
+compliance_verified = true
+terms_url = "https://github.com/roosterkid/openproxylist"
+min_interval_seconds = 1800
+max_requests_per_round = 1
+max_per_source = 150
+notes = "精简去噪的 HTTPS 公开列表"
+
+[[sources]]
+id = "hookzof-socks5"
+name = "Hookzof SOCKS5 List"
+type = "text"
+default_protocol = "socks5"
+url = "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt"
+enabled = true
+compliance_verified = true
+terms_url = "https://github.com/hookzof/socks5_list"
+min_interval_seconds = 1800
+max_requests_per_round = 1
+max_per_source = 150
+notes = "老牌持续更新的 SOCKS5 列表"
+
+[[sources]]
+id = "ercin-http"
+name = "ErcinDedeoglu HTTP"
+type = "text"
+default_protocol = "http"
+url = "https://raw.githubusercontent.com/ErcinDedeoglu/proxies/main/proxies/http.txt"
+enabled = false
+compliance_verified = true
+terms_url = "https://github.com/ErcinDedeoglu/proxies"
+min_interval_seconds = 3600
+max_requests_per_round = 1
+max_per_source = 200
+notes = "补充大池，按需开启"
+
+[[sources]]
+id = "ercin-socks5"
+name = "ErcinDedeoglu SOCKS5"
+type = "text"
+default_protocol = "socks5"
+url = "https://raw.githubusercontent.com/ErcinDedeoglu/proxies/main/proxies/socks5.txt"
+enabled = false
+compliance_verified = true
+terms_url = "https://github.com/ErcinDedeoglu/proxies"
+min_interval_seconds = 3600
+max_requests_per_round = 1
+max_per_source = 200
+notes = "补充大池，按需开启"
+
+[[sources]]
+id = "zloi-http"
+name = "hideip.me HTTP (zloi-user)"
+type = "text"
+default_protocol = "http"
+url = "https://raw.githubusercontent.com/zloi-user/hideip.me/main/http.txt"
+enabled = false
+compliance_verified = true
+terms_url = "https://github.com/zloi-user/hideip.me"
+min_interval_seconds = 3600
+max_requests_per_round = 1
+max_per_source = 200
+notes = "格式 ip:port:国家，已自动剥离国家后缀，按需开启"
+
+[[sources]]
+id = "zloi-socks5"
+name = "hideip.me SOCKS5 (zloi-user)"
+type = "text"
+default_protocol = "socks5"
+url = "https://raw.githubusercontent.com/zloi-user/hideip.me/main/socks5.txt"
+enabled = false
+compliance_verified = true
+terms_url = "https://github.com/zloi-user/hideip.me"
+min_interval_seconds = 3600
+max_requests_per_round = 1
+max_per_source = 200
+notes = "格式 ip:port:国家，已自动剥离国家后缀，按需开启"
+
+[[sources]]
+id = "clarketm-http"
+name = "Clarketm Proxy List"
+type = "text"
+default_protocol = "http"
+url = "https://raw.githubusercontent.com/clarketm/proxy-list/master/proxy-list-raw.txt"
+enabled = false
+compliance_verified = true
+terms_url = "https://github.com/clarketm/proxy-list"
+min_interval_seconds = 3600
+max_requests_per_round = 1
+max_per_source = 200
+notes = "补充 HTTP 列表，按需开启"
+
+[[sources]]
+id = "sunny9577-json"
+name = "Sunny9577 Proxy Scraper (JSON)"
+type = "json"
+url = "https://raw.githubusercontent.com/sunny9577/proxy-scraper/master/proxies.json"
+enabled = false
+compliance_verified = true
+terms_url = "https://github.com/sunny9577/proxy-scraper"
+min_interval_seconds = 3600
+max_requests_per_round = 1
+max_per_source = 200
+notes = "补充 JSON 列表，按需开启"
+
+[[sources]]
+id = "speedx-http"
+name = "TheSpeedX HTTP"
+type = "text"
+default_protocol = "http"
+url = "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt"
+enabled = false
+compliance_verified = true
+terms_url = "https://github.com/TheSpeedX/PROXY-List"
+min_interval_seconds = 3600
+max_requests_per_round = 1
+max_per_source = 200
+notes = "老牌大池，条目多但失效率高，按需开启"
+
+[[sources]]
+id = "speedx-socks5"
+name = "TheSpeedX SOCKS5"
+type = "text"
+default_protocol = "socks5"
+url = "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt"
+enabled = false
+compliance_verified = true
+terms_url = "https://github.com/TheSpeedX/PROXY-List"
+min_interval_seconds = 3600
+max_requests_per_round = 1
+max_per_source = 200
+notes = "老牌 SOCKS5 大池，按需开启"
+
+[[sources]]
+id = "jetkai-online-proxies"
+name = "Jetkai Online Proxies"
+type = "text"
+default_protocol = "http"
+url = "https://raw.githubusercontent.com/jetkai/proxy-list/main/online-proxies/txt/proxies.txt"
+enabled = false
+compliance_verified = true
+terms_url = "https://github.com/jetkai/proxy-list"
+min_interval_seconds = 3600
+max_requests_per_round = 1
+max_per_source = 200
+notes = "每小时更新，按需开启"
+
+# ==============================================================================
+# 二、自定义 / 免费试用源模板（默认未启用）
+# 如需接入真正的住宅代理试用 API 或本地样本文件，请填写真实地址与条款链接后启用。
+# ==============================================================================
+
+[[sources]]
+id = "replace-with-free-trial-json-feed"
+name = "自定义试用 JSON 源"
+type = "json"
+url = "https://example.com/proxies.json"
+enabled = false
+compliance_verified = false
+terms_url = ""
+min_interval_seconds = 3600
+max_requests_per_round = 1
+max_per_source = 500
+notes = "占位模板：填入允许免费试用的 JSON 接口后启用"
+
+[[sources]]
+id = "replace-with-free-trial-csv-feed"
+name = "自定义试用 CSV 源"
+type = "csv"
+url = "https://example.com/proxies.csv"
+enabled = false
+compliance_verified = false
+terms_url = ""
+min_interval_seconds = 3600
+max_requests_per_round = 1
+max_per_source = 500
+notes = "占位模板：填入 CSV 格式代理列表后启用"
+
+[[sources]]
+id = "replace-with-free-trial-text-list"
+name = "自定义试用 TXT 源"
+type = "text"
+default_protocol = "http"
+url = "https://example.com/proxies.txt"
+enabled = false
+compliance_verified = false
+terms_url = ""
+min_interval_seconds = 3600
+max_requests_per_round = 1
+max_per_source = 500
+notes = "占位模板：每行 ip:port 或 scheme://ip:port"
+
+[[sources]]
+id = "local-fixture"
+name = "本地 JSON 样本"
+type = "file_json"
+path = "data/local_proxies.json"
+enabled = false
+compliance_verified = false
+terms_url = ""
+min_interval_seconds = 0
+max_requests_per_round = 1
+max_per_source = 500
+notes = "本地调试或手动导入用 JSON 文件"

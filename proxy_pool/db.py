@@ -1,0 +1,1380 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterable, Optional
+
+from .models import ProbeResult, ProxyCandidate
+
+LOCAL_TZ = datetime.now().astimezone().tzinfo or timezone(timedelta(hours=8))
+
+
+def now_iso() -> str:
+    return datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def future_iso(minutes: int) -> str:
+    return (datetime.now(LOCAL_TZ) + timedelta(minutes=minutes)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+class ProxyDatabase:
+    def __init__(self, db_path: Path | str):
+        self.db_path = Path(db_path).resolve()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=30.0)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._init_schema()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def _init_schema(self) -> None:
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS proxies (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                protocol TEXT NOT NULL,
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                username TEXT,
+                password TEXT,
+                source_id TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                exit_ip TEXT,
+                latency_ms INTEGER,
+                anonymity TEXT NOT NULL DEFAULT 'unknown',
+                residential_type TEXT NOT NULL DEFAULT 'unknown',
+                country_code TEXT,
+                country_name TEXT,
+                region TEXT,
+                city TEXT,
+                asn TEXT,
+                org TEXT,
+                isp TEXT,
+                is_hosting INTEGER,
+                is_mobile INTEGER,
+                is_proxy_flag INTEGER,
+                fail_count INTEGER NOT NULL DEFAULT 0,
+                success_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                notes TEXT,
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                last_checked_at TEXT,
+                expires_at TEXT,
+                UNIQUE(protocol, host, port)
+            );
+            CREATE INDEX IF NOT EXISTS idx_proxies_status ON proxies(status);
+            CREATE INDEX IF NOT EXISTS idx_proxies_source ON proxies(source_id);
+            CREATE INDEX IF NOT EXISTS idx_proxies_protocol ON proxies(protocol);
+            CREATE INDEX IF NOT EXISTS idx_proxies_exit_ip ON proxies(exit_ip);
+            CREATE INDEX IF NOT EXISTS idx_proxies_latency ON proxies(latency_ms);
+
+            CREATE TABLE IF NOT EXISTS probe_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                proxy_id INTEGER NOT NULL,
+                checked_at TEXT NOT NULL,
+                ok INTEGER NOT NULL,
+                latency_ms INTEGER,
+                exit_ip TEXT,
+                anonymity TEXT,
+                error TEXT,
+                FOREIGN KEY(proxy_id) REFERENCES proxies(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_history_proxy ON probe_history(proxy_id, id DESC);
+
+            CREATE TABLE IF NOT EXISTS source_runs (
+                source_id TEXT PRIMARY KEY,
+                last_run_at TEXT,
+                last_ok INTEGER NOT NULL DEFAULT 0,
+                fetched INTEGER NOT NULL DEFAULT 0,
+                accepted INTEGER NOT NULL DEFAULT 0,
+                rejected INTEGER NOT NULL DEFAULT 0,
+                reject_detail TEXT,
+                last_error TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS ip_cache (
+                ip TEXT PRIMARY KEY,
+                country_code TEXT,
+                country_name TEXT,
+                region TEXT,
+                city TEXT,
+                asn TEXT,
+                org TEXT,
+                isp TEXT,
+                is_hosting INTEGER,
+                is_mobile INTEGER,
+                is_proxy_flag INTEGER,
+                residential_type TEXT NOT NULL DEFAULT 'unknown',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                level TEXT NOT NULL,
+                message TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS ip_change_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                gateway_id INTEGER,
+                gateway_name TEXT,
+                listen_port INTEGER,
+                old_ip TEXT,
+                new_ip TEXT,
+                node_label TEXT,
+                reason TEXT,
+                ok INTEGER NOT NULL DEFAULT 1,
+                detail TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_ip_change_logs_gw ON ip_change_logs(gateway_id, id DESC);
+
+            CREATE TABLE IF NOT EXISTS kv_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS subscriptions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                url TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_updated_at TEXT,
+                last_ok INTEGER,
+                last_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS gateways (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                listen_host TEXT NOT NULL DEFAULT '127.0.0.1',
+                listen_port INTEGER NOT NULL UNIQUE,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                mode TEXT NOT NULL DEFAULT 'rotate',
+                origin_filter TEXT NOT NULL DEFAULT 'all',
+                protocol_filter TEXT NOT NULL DEFAULT '',
+                anonymity_filter TEXT NOT NULL DEFAULT '',
+                residential_filter TEXT NOT NULL DEFAULT '',
+                country_filter TEXT NOT NULL DEFAULT '',
+                source_filter TEXT NOT NULL DEFAULT '',
+                max_latency_ms INTEGER NOT NULL DEFAULT 0,
+                max_retries INTEGER NOT NULL DEFAULT 3,
+                pinned_proxy_id INTEGER,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+        # Safe migrations for existing databases
+        existing_cols = {
+            r["name"] for r in self._conn.execute("PRAGMA table_info(proxies)").fetchall()
+        }
+        migrations = [
+            ("node_name", "TEXT"),
+            ("origin", "TEXT NOT NULL DEFAULT 'public'"),
+            ("raw_config", "TEXT"),
+            ("bridge_port", "INTEGER"),
+        ]
+        for col, ddl in migrations:
+            if col not in existing_cols:
+                self._conn.execute(f"ALTER TABLE proxies ADD COLUMN {col} {ddl}")
+        # Remove legacy UNIQUE(protocol, host, port) constraint by safely migrating table if present
+        tbl_sql_row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='proxies'"
+        ).fetchone()
+        tbl_sql = (tbl_sql_row["sql"] if tbl_sql_row else "") or ""
+        if "UNIQUE(protocol, host, port)" in tbl_sql.replace(" ", "").replace("UNIQUE(protocol,host,port)", "UNIQUE(protocol, host, port)"):
+            self._conn.execute("PRAGMA foreign_keys=OFF;")
+            self._conn.executescript(
+                """
+                CREATE TABLE proxies_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    protocol TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    port INTEGER NOT NULL,
+                    username TEXT,
+                    password TEXT,
+                    source_id TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    exit_ip TEXT,
+                    latency_ms INTEGER,
+                    anonymity TEXT NOT NULL DEFAULT 'unknown',
+                    residential_type TEXT NOT NULL DEFAULT 'unknown',
+                    country_code TEXT,
+                    country_name TEXT,
+                    region TEXT,
+                    city TEXT,
+                    asn TEXT,
+                    org TEXT,
+                    isp TEXT,
+                    is_hosting INTEGER,
+                    is_mobile INTEGER,
+                    is_proxy_flag INTEGER,
+                    fail_count INTEGER NOT NULL DEFAULT 0,
+                    success_count INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    notes TEXT,
+                    node_name TEXT,
+                    origin TEXT NOT NULL DEFAULT 'public',
+                    raw_config TEXT,
+                    bridge_port INTEGER,
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    last_checked_at TEXT,
+                    expires_at TEXT
+                );
+                INSERT INTO proxies_new (
+                    id, protocol, host, port, username, password, source_id, status,
+                    exit_ip, latency_ms, anonymity, residential_type, country_code, country_name,
+                    region, city, asn, org, isp, is_hosting, is_mobile, is_proxy_flag,
+                    fail_count, success_count, last_error, notes, node_name, origin, raw_config,
+                    bridge_port, first_seen_at, last_seen_at, last_checked_at, expires_at
+                ) SELECT
+                    id, protocol, host, port, username, password, source_id, status,
+                    exit_ip, latency_ms, anonymity, residential_type, country_code, country_name,
+                    region, city, asn, org, isp, is_hosting, is_mobile, is_proxy_flag,
+                    fail_count, success_count, last_error, notes, node_name, origin, raw_config,
+                    bridge_port, first_seen_at, last_seen_at, last_checked_at, expires_at
+                FROM proxies;
+                DROP TABLE proxies;
+                ALTER TABLE proxies_new RENAME TO proxies;
+                CREATE INDEX IF NOT EXISTS idx_proxies_status ON proxies(status);
+                CREATE INDEX IF NOT EXISTS idx_proxies_source ON proxies(source_id);
+                CREATE INDEX IF NOT EXISTS idx_proxies_protocol ON proxies(protocol);
+                CREATE INDEX IF NOT EXISTS idx_proxies_exit_ip ON proxies(exit_ip);
+                CREATE INDEX IF NOT EXISTS idx_proxies_latency ON proxies(latency_ms);
+                """
+            )
+            self._conn.execute("PRAGMA foreign_keys=ON;")
+
+        # Replace legacy single unique index with scoped partial unique indexes:
+        # - public proxies deduplicate globally by (protocol, host, port)
+        # - subscription nodes isolate per source_id so overlapping subscriptions NEVER overwrite each other
+        self._conn.execute("DROP INDEX IF EXISTS uq_proxies_entry")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_proxies_origin ON proxies(origin)")
+        # Safe migration for gateways.rotate_interval_minutes
+        gw_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(gateways)").fetchall()}
+        if "rotate_interval_minutes" not in gw_cols:
+            self._conn.execute("ALTER TABLE gateways ADD COLUMN rotate_interval_minutes INTEGER NOT NULL DEFAULT 0")
+        self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_proxies_public ON proxies(protocol, host, port) WHERE COALESCE(origin, 'public') = 'public'"
+        )
+        self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_proxies_sub ON proxies(source_id, protocol, host, port, COALESCE(node_name, '')) WHERE origin = 'subscription'"
+        )
+
+        # Seed default multi-port gateways only once when table is empty
+        gw_count = int(self._conn.execute("SELECT COUNT(*) FROM gateways").fetchone()[0])
+        if gw_count == 0:
+            ts = now_iso()
+            defaults = [
+                ("公开池 · 综合轮换", "127.0.0.1", 18080, 1, "rotate", "public", "", "", "", "", "", 0, 3, None, 0, ts),
+                ("公开池 · 住宅/ISP", "127.0.0.1", 18081, 1, "rotate", "public", "", "", "residential_any", "", "", 0, 3, None, 0, ts),
+                ("公开池 · 高匿低延迟", "127.0.0.1", 18082, 1, "fastest", "public", "", "elite", "", "", "", 1500, 3, None, 0, ts),
+                ("订阅节点专属", "127.0.0.1", 18083, 1, "sticky", "subscription", "", "", "", "", "", 0, 3, None, 0, ts),
+                ("公开池 · 亚太地区", "127.0.0.1", 18084, 1, "rotate", "public", "", "", "", "ID,VN,KR,TH,PK,MN,HK,KH,KG,IN,BD,SG,JP,TW,MY,PH,CN,AU,NZ", "", 0, 3, None, 0, ts),
+                ("公开池 · 欧洲地区", "127.0.0.1", 18085, 1, "rotate", "public", "", "", "", "RU,UA,NL,TR,PL,GB,DE,AL,FR,ES,IT,SE,FI,NO,CH,AT,BE,CZ,RO,BG,PT,IE,GR,DK,HU,SK,HR,RS,MD,BY", "", 0, 3, None, 0, ts),
+                ("公开池 · 北美/拉美", "127.0.0.1", 18086, 1, "rotate", "public", "", "", "", "US,MX,CA,BR,AR,VE,CL,CO,PE,EC,UY,PY,BO,CR,PA", "", 0, 3, None, 0, ts),
+                ("公开池 · 中东/非洲", "127.0.0.1", 18087, 1, "rotate", "public", "", "", "", "ZA,UG,PS,NG,MG,KE,BW,AZ,AE,EG,MA,SA,IL,IR,IQ,JO,KW,QA,OM,BH,TN,DZ,GH,TZ,ET,SN", "", 0, 3, None, 0, ts),
+            ]
+            self._conn.executemany(
+                """
+                INSERT INTO gateways (
+                    name, listen_host, listen_port, enabled, mode, origin_filter,
+                    protocol_filter, anonymity_filter, residential_filter, country_filter,
+                    source_filter, max_latency_ms, max_retries, pinned_proxy_id,
+                    rotate_interval_minutes, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                defaults,
+            )
+        self._conn.commit()
+
+    # ---------- Logs ----------
+    def add_log(self, level: str, message: str) -> dict[str, Any]:
+        ts = now_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO logs (ts, level, message) VALUES (?, ?, ?)",
+                (ts, level.upper(), message),
+            )
+            log_id = cur.lastrowid
+            # Keep last 2000 log lines
+            if log_id and log_id % 100 == 0:
+                self._conn.execute(
+                    "DELETE FROM logs WHERE id <= (SELECT MAX(id) - 2000 FROM logs)"
+                )
+            self._conn.commit()
+        return {"id": log_id, "ts": ts, "level": level.upper(), "message": message}
+
+    def get_logs(self, limit: int = 300, after_id: int = 0) -> list[dict[str, Any]]:
+        limit = max(1, min(1000, limit))
+        with self._lock:
+            if after_id > 0:
+                rows = self._conn.execute(
+                    "SELECT id, ts, level, message FROM logs WHERE id > ? ORDER BY id ASC LIMIT ?",
+                    (after_id, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT id, ts, level, message FROM (SELECT id, ts, level, message FROM logs ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+                    (limit,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def clear_logs(self) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM logs")
+            self._conn.commit()
+
+    def add_ip_change_log(
+        self,
+        gateway_id: int | None,
+        gateway_name: str,
+        listen_port: int | None,
+        old_ip: str,
+        new_ip: str,
+        node_label: str,
+        reason: str,
+        ok: bool = True,
+        detail: str = "",
+    ) -> dict[str, Any]:
+        ts = now_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO ip_change_logs (
+                    ts, gateway_id, gateway_name, listen_port, old_ip, new_ip, node_label, reason, ok, detail
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts,
+                    gateway_id,
+                    (gateway_name or "")[:64],
+                    listen_port,
+                    (old_ip or "")[:64],
+                    (new_ip or "")[:64],
+                    (node_label or "")[:120],
+                    (reason or "")[:40],
+                    1 if ok else 0,
+                    (detail or "")[:160],
+                ),
+            )
+            rid = cur.lastrowid
+            if rid and rid % 50 == 0:
+                self._conn.execute(
+                    "DELETE FROM ip_change_logs WHERE id <= (SELECT MAX(id) - 500 FROM ip_change_logs)"
+                )
+            self._conn.commit()
+        return {"id": rid, "ts": ts, "gateway_id": gateway_id, "old_ip": old_ip, "new_ip": new_ip, "reason": reason, "ok": ok}
+
+    def get_ip_change_logs(self, limit: int = 200, gateway_id: int = 0) -> list[dict[str, Any]]:
+        limit = max(1, min(500, int(limit)))
+        with self._lock:
+            if gateway_id > 0:
+                rows = self._conn.execute(
+                    "SELECT * FROM ip_change_logs WHERE gateway_id = ? ORDER BY id DESC LIMIT ?",
+                    (int(gateway_id), limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM ip_change_logs ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def clear_ip_change_logs(self) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM ip_change_logs")
+            self._conn.commit()
+
+    # ---------- Key-Value Settings ----------
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM kv_settings WHERE key = ?", (key,)).fetchone()
+        if row is None:
+            return default
+        try:
+            return json.loads(row["value"])
+        except Exception:
+            return default
+
+    def set_setting(self, key: str, value: Any) -> None:
+        raw = json.dumps(value, ensure_ascii=False)
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO kv_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, raw),
+            )
+            self._conn.commit()
+
+    # ---------- Sources ----------
+    def record_source_run(
+        self,
+        source_id: str,
+        ok: bool,
+        fetched: int,
+        accepted: int,
+        rejected: int,
+        reject_detail: dict[str, int] | None = None,
+        error: str | None = None,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO source_runs (source_id, last_run_at, last_ok, fetched, accepted, rejected, reject_detail, last_error)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source_id) DO UPDATE SET
+                    last_run_at = excluded.last_run_at,
+                    last_ok = excluded.last_ok,
+                    fetched = excluded.fetched,
+                    accepted = excluded.accepted,
+                    rejected = excluded.rejected,
+                    reject_detail = excluded.reject_detail,
+                    last_error = excluded.last_error
+                """,
+                (
+                    source_id,
+                    now_iso(),
+                    1 if ok else 0,
+                    fetched,
+                    accepted,
+                    rejected,
+                    json.dumps(reject_detail or {}, ensure_ascii=False),
+                    error,
+                ),
+            )
+            self._conn.commit()
+
+    def get_source_runs(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM source_runs").fetchall()
+        result: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            d = dict(r)
+            try:
+                d["reject_detail"] = json.loads(d["reject_detail"] or "{}")
+            except Exception:
+                d["reject_detail"] = {}
+            result[d["source_id"]] = d
+        return result
+
+    def get_source_counts(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT source_id,
+                       COUNT(*) AS total,
+                       SUM(CASE WHEN status='valid' THEN 1 ELSE 0 END) AS valid,
+                       SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS pending
+                FROM proxies
+                GROUP BY source_id
+                """
+            ).fetchall()
+            proto_rows = self._conn.execute(
+                """
+                SELECT source_id, protocol,
+                       COUNT(*) AS total,
+                       SUM(CASE WHEN status='valid' THEN 1 ELSE 0 END) AS valid
+                FROM proxies
+                GROUP BY source_id, protocol
+                """
+            ).fetchall()
+        out: dict[str, dict[str, Any]] = {
+            r["source_id"]: {
+                "total": int(r["total"] or 0),
+                "valid": int(r["valid"] or 0),
+                "pending": int(r["pending"] or 0),
+                "by_protocol": {},
+            }
+            for r in rows
+        }
+        for pr in proto_rows:
+            sid = pr["source_id"]
+            if sid in out:
+                out[sid]["by_protocol"][pr["protocol"]] = {
+                    "total": int(pr["total"] or 0),
+                    "valid": int(pr["valid"] or 0),
+                }
+        return out
+
+    def get_chip_summary(self) -> dict[str, Any]:
+        with self._lock:
+            origin_rows = self._conn.execute(
+                "SELECT COALESCE(origin,'public') origin, COUNT(*) total, SUM(CASE WHEN status='valid' THEN 1 ELSE 0 END) valid FROM proxies GROUP BY COALESCE(origin,'public')"
+            ).fetchall()
+            proto_rows = self._conn.execute(
+                "SELECT protocol, COUNT(*) total, SUM(CASE WHEN status='valid' THEN 1 ELSE 0 END) valid FROM proxies GROUP BY protocol ORDER BY total DESC"
+            ).fetchall()
+            country_rows = self._conn.execute(
+                """
+                SELECT UPPER(country_code) cc, MAX(COALESCE(country_name,'')) cn,
+                       COUNT(*) total, SUM(CASE WHEN status='valid' THEN 1 ELSE 0 END) valid
+                FROM proxies
+                WHERE country_code IS NOT NULL AND country_code != ''
+                GROUP BY UPPER(country_code)
+                ORDER BY valid DESC, total DESC
+                LIMIT 30
+                """
+            ).fetchall()
+        origins = {r["origin"]: {"total": int(r["total"] or 0), "valid": int(r["valid"] or 0)} for r in origin_rows}
+        protocols = [
+            {"protocol": r["protocol"], "total": int(r["total"] or 0), "valid": int(r["valid"] or 0)}
+            for r in proto_rows
+        ]
+        countries = [
+            {"cc": r["cc"], "cn": r["cn"], "total": int(r["total"] or 0), "valid": int(r["valid"] or 0)}
+            for r in country_rows
+        ]
+        return {"origins": origins, "protocols": protocols, "countries": countries}
+
+    # ---------- Proxies ----------
+    def upsert_candidates(self, candidates: Iterable[ProxyCandidate]) -> tuple[int, int, list[int]]:
+        """Insert new candidates or refresh last_seen_at. Returns (inserted, updated, ids)."""
+        ts = now_iso()
+        inserted = 0
+        updated = 0
+        ids: list[int] = []
+        with self._lock:
+            for c in candidates:
+                origin = c.origin or "public"
+                if origin == "subscription":
+                    row = self._conn.execute(
+                        "SELECT id, status FROM proxies WHERE origin='subscription' AND source_id=? AND protocol=? AND host=? AND port=? AND COALESCE(node_name,'')=?",
+                        (c.source_id, c.protocol, c.host, c.port, c.node_name or ""),
+                    ).fetchone()
+                else:
+                    row = self._conn.execute(
+                        "SELECT id, status FROM proxies WHERE COALESCE(origin,'public')='public' AND protocol=? AND host=? AND port=?",
+                        (c.protocol, c.host, c.port),
+                    ).fetchone()
+                if row is None:
+                    cur = self._conn.execute(
+                        """
+                        INSERT INTO proxies (
+                            protocol, host, port, username, password, source_id, status,
+                            exit_ip, anonymity, country_code, country_name, city, asn, org, notes,
+                            node_name, origin, raw_config,
+                            first_seen_at, last_seen_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            c.protocol,
+                            c.host,
+                            c.port,
+                            c.username,
+                            c.password,
+                            c.source_id,
+                            c.exit_ip,
+                            c.anonymity or "unknown",
+                            c.country_code,
+                            c.country_name,
+                            c.city,
+                            c.asn,
+                            c.org,
+                            c.notes,
+                            c.node_name,
+                            origin,
+                            c.raw_config,
+                            ts,
+                            ts,
+                        ),
+                    )
+                    if cur.lastrowid:
+                        ids.append(int(cur.lastrowid))
+                    inserted += 1
+                else:
+                    pid = int(row["id"])
+                    ids.append(pid)
+                    # Re-queue expired/failed entries on re-sighting, keep valid as-is until re-probe
+                    new_status = "pending" if row["status"] in ("expired", "failed") else row["status"]
+                    self._conn.execute(
+                        """
+                        UPDATE proxies SET
+                            source_id = ?,
+                            status = ?,
+                            username = COALESCE(?, username),
+                            password = COALESCE(?, password),
+                            country_code = COALESCE(country_code, ?),
+                            country_name = COALESCE(country_name, ?),
+                            city = COALESCE(city, ?),
+                            asn = COALESCE(asn, ?),
+                            org = COALESCE(org, ?),
+                            node_name = COALESCE(?, node_name),
+                            origin = ?,
+                            raw_config = COALESCE(?, raw_config),
+                            last_seen_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            c.source_id,
+                            new_status,
+                            c.username,
+                            c.password,
+                            c.country_code,
+                            c.country_name,
+                            c.city,
+                            c.asn,
+                            c.org,
+                            c.node_name,
+                            origin,
+                            c.raw_config,
+                            ts,
+                            pid,
+                        ),
+                    )
+                    updated += 1
+            self._conn.commit()
+        return inserted, updated, ids
+
+    def get_proxies_by_ids(self, ids: list[int]) -> list[dict[str, Any]]:
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM proxies WHERE id IN ({placeholders})",
+                ids,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_all_proxy_rows_for_probe(self, limit: int = 0) -> list[dict[str, Any]]:
+        sql = """
+            SELECT * FROM proxies
+            ORDER BY
+                CASE status
+                    WHEN 'pending' THEN 0
+                    WHEN 'expired' THEN 1
+                    WHEN 'valid' THEN 2
+                    ELSE 3
+                END,
+                COALESCE(last_checked_at, '') ASC
+        """
+        params: list[Any] = []
+        if limit > 0:
+            sql += " LIMIT ?"
+            params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def apply_probe_results(
+        self,
+        results: list[ProbeResult],
+        valid_ttl_minutes: int = 45,
+        max_fail_before_remove: int = 5,
+    ) -> None:
+        if not results:
+            return
+        ts = now_iso()
+        exp = future_iso(valid_ttl_minutes)
+        with self._lock:
+            for r in results:
+                self._conn.execute(
+                    """
+                    INSERT INTO probe_history (proxy_id, checked_at, ok, latency_ms, exit_ip, anonymity, error)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        r.proxy_id,
+                        ts,
+                        1 if r.ok else 0,
+                        r.latency_ms,
+                        r.exit_ip,
+                        r.anonymity,
+                        r.error,
+                    ),
+                )
+                # Trim per-proxy history to latest 20 entries
+                self._conn.execute(
+                    """
+                    DELETE FROM probe_history
+                    WHERE proxy_id = ? AND id NOT IN (
+                        SELECT id FROM probe_history WHERE proxy_id = ? ORDER BY id DESC LIMIT 20
+                    )
+                    """,
+                    (r.proxy_id, r.proxy_id),
+                )
+                if r.ok:
+                    geo = r.geo or {}
+                    # Subscription nodes behave like Clash/Mihomo nodes: stay valid (no auto TTL expiry)
+                    # Public free proxies expire after valid_ttl_minutes
+                    self._conn.execute(
+                        """
+                        UPDATE proxies SET
+                            status = 'valid',
+                            exit_ip = COALESCE(?, exit_ip),
+                            latency_ms = ?,
+                            anonymity = CASE WHEN ? != 'unknown' THEN ? ELSE anonymity END,
+                            country_code = COALESCE(?, country_code),
+                            country_name = COALESCE(?, country_name),
+                            region = COALESCE(?, region),
+                            city = COALESCE(?, city),
+                            asn = COALESCE(?, asn),
+                            org = COALESCE(?, org),
+                            isp = COALESCE(?, isp),
+                            is_hosting = COALESCE(?, is_hosting),
+                            is_mobile = COALESCE(?, is_mobile),
+                            is_proxy_flag = COALESCE(?, is_proxy_flag),
+                            residential_type = COALESCE(?, residential_type),
+                            success_count = success_count + 1,
+                            fail_count = 0,
+                            last_error = NULL,
+                            last_checked_at = ?,
+                            expires_at = CASE WHEN origin = 'subscription' THEN NULL ELSE ? END
+                        WHERE id = ?
+                        """,
+                        (
+                            r.exit_ip,
+                            r.latency_ms,
+                            r.anonymity,
+                            r.anonymity,
+                            geo.get("country_code"),
+                            geo.get("country_name"),
+                            geo.get("region"),
+                            geo.get("city"),
+                            geo.get("asn"),
+                            geo.get("org"),
+                            geo.get("isp"),
+                            geo.get("is_hosting"),
+                            geo.get("is_mobile"),
+                            geo.get("is_proxy_flag"),
+                            geo.get("residential_type"),
+                            ts,
+                            exp,
+                            r.proxy_id,
+                        ),
+                    )
+                else:
+                    self._conn.execute(
+                        """
+                        UPDATE proxies SET
+                            status = 'failed',
+                            fail_count = fail_count + 1,
+                            last_error = ?,
+                            last_checked_at = ?,
+                            expires_at = NULL
+                        WHERE id = ?
+                        """,
+                        ((r.error or "probe failed")[:200], ts, r.proxy_id),
+                    )
+            if max_fail_before_remove > 0:
+                # Never auto-delete user's own subscription nodes!
+                self._conn.execute(
+                    "DELETE FROM proxies WHERE COALESCE(origin, 'public') = 'public' AND status = 'failed' AND fail_count >= ?",
+                    (max_fail_before_remove,),
+                )
+            self._conn.commit()
+
+    def expire_stale(self) -> int:
+        ts = now_iso()
+        with self._lock:
+            # Only expire public free proxies; subscription nodes stay valid until a probe actually fails
+            cur = self._conn.execute(
+                "UPDATE proxies SET status = 'expired' WHERE COALESCE(origin, 'public') = 'public' AND status = 'valid' AND expires_at IS NOT NULL AND expires_at < ?",
+                (ts,),
+            )
+            count = cur.rowcount or 0
+            # Also clear any stale expires_at left on previously-validated subscription nodes
+            self._conn.execute(
+                "UPDATE proxies SET expires_at = NULL WHERE origin = 'subscription' AND status = 'valid' AND expires_at IS NOT NULL"
+            )
+            self._conn.commit()
+        return count
+
+    # ---------- IP Geo/Residential Cache ----------
+    def get_cached_ips(self, ips: list[str]) -> dict[str, dict[str, Any]]:
+        if not ips:
+            return {}
+        unique = list(dict.fromkeys(ips))
+        out: dict[str, dict[str, Any]] = {}
+        with self._lock:
+            for i in range(0, len(unique), 400):
+                chunk = unique[i : i + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"SELECT * FROM ip_cache WHERE ip IN ({placeholders})", chunk
+                ).fetchall()
+                for r in rows:
+                    out[r["ip"]] = dict(r)
+        return out
+
+    def save_ip_cache_batch(self, items: list[dict[str, Any]]) -> None:
+        if not items:
+            return
+        ts = now_iso()
+        with self._lock:
+            for d in items:
+                ip = d.get("ip")
+                if not ip:
+                    continue
+                self._conn.execute(
+                    """
+                    INSERT INTO ip_cache (
+                        ip, country_code, country_name, region, city, asn, org, isp,
+                        is_hosting, is_mobile, is_proxy_flag, residential_type, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(ip) DO UPDATE SET
+                        country_code = excluded.country_code,
+                        country_name = excluded.country_name,
+                        region = excluded.region,
+                        city = excluded.city,
+                        asn = excluded.asn,
+                        org = excluded.org,
+                        isp = excluded.isp,
+                        is_hosting = excluded.is_hosting,
+                        is_mobile = excluded.is_mobile,
+                        is_proxy_flag = excluded.is_proxy_flag,
+                        residential_type = excluded.residential_type,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        ip,
+                        d.get("country_code"),
+                        d.get("country_name"),
+                        d.get("region"),
+                        d.get("city"),
+                        d.get("asn"),
+                        d.get("org"),
+                        d.get("isp"),
+                        d.get("is_hosting"),
+                        d.get("is_mobile"),
+                        d.get("is_proxy_flag"),
+                        d.get("residential_type", "unknown"),
+                        ts,
+                    ),
+                )
+            self._conn.commit()
+
+    def apply_ip_info_to_proxies(self, ip_map: dict[str, dict[str, Any]]) -> int:
+        if not ip_map:
+            return 0
+        updated = 0
+        with self._lock:
+            for ip, d in ip_map.items():
+                cur = self._conn.execute(
+                    """
+                    UPDATE proxies SET
+                        country_code = COALESCE(?, country_code),
+                        country_name = COALESCE(?, country_name),
+                        region = COALESCE(?, region),
+                        city = COALESCE(?, city),
+                        asn = COALESCE(?, asn),
+                        org = COALESCE(?, org),
+                        isp = COALESCE(?, isp),
+                        is_hosting = ?,
+                        is_mobile = ?,
+                        is_proxy_flag = ?,
+                        residential_type = ?
+                    WHERE exit_ip = ?
+                    """,
+                    (
+                        d.get("country_code"),
+                        d.get("country_name"),
+                        d.get("region"),
+                        d.get("city"),
+                        d.get("asn"),
+                        d.get("org"),
+                        d.get("isp"),
+                        d.get("is_hosting"),
+                        d.get("is_mobile"),
+                        d.get("is_proxy_flag"),
+                        d.get("residential_type", "unknown"),
+                        ip,
+                    ),
+                )
+                updated += cur.rowcount or 0
+            self._conn.commit()
+        return updated
+
+    def get_exit_ips_missing_geo(self, limit: int = 500) -> list[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT DISTINCT exit_ip FROM proxies
+                WHERE status = 'valid' AND exit_ip IS NOT NULL AND exit_ip != ''
+                  AND (residential_type = 'unknown' OR residential_type IS NULL)
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [str(r["exit_ip"]) for r in rows]
+
+    # ---------- Stats & Queries ----------
+    def get_stats(self) -> dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN status='valid' THEN 1 ELSE 0 END) AS valid,
+                    SUM(CASE WHEN status='valid' AND residential_type IN ('residential','isp','mobile') THEN 1 ELSE 0 END) AS residential,
+                    SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS pending,
+                    SUM(CASE WHEN status='expired' THEN 1 ELSE 0 END) AS expired,
+                    SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed,
+                    AVG(CASE WHEN status='valid' AND latency_ms IS NOT NULL THEN latency_ms ELSE NULL END) AS avg_latency
+                FROM proxies
+                """
+            ).fetchone()
+        avg_lat = row["avg_latency"]
+        return {
+            "total": int(row["total"] or 0),
+            "valid": int(row["valid"] or 0),
+            "residential": int(row["residential"] or 0),
+            "pending": int(row["pending"] or 0),
+            "expired": int(row["expired"] or 0),
+            "failed": int(row["failed"] or 0),
+            "avg_latency_ms": round(avg_lat) if avg_lat is not None else None,
+        }
+
+    def query_proxies(
+        self,
+        q: str = "",
+        protocol: str = "",
+        status: str = "",
+        anonymity: str = "",
+        residential: str = "",
+        source: str = "",
+        origin: str = "",
+        country: str = "",
+        limit: int = 200,
+        offset: int = 0,
+        sort: str = "latency_asc",
+    ) -> tuple[list[dict[str, Any]], int]:
+        where: list[str] = []
+        params: list[Any] = []
+        if q:
+            like = f"%{q.strip()}%"
+            where.append(
+                "(host LIKE ? OR CAST(port AS TEXT) LIKE ? OR source_id LIKE ? OR COALESCE(node_name,'') LIKE ? OR COALESCE(exit_ip,'') LIKE ? OR COALESCE(country_name,'') LIKE ? OR COALESCE(country_code,'') LIKE ? OR COALESCE(city,'') LIKE ? OR COALESCE(org,'') LIKE ? OR COALESCE(notes,'') LIKE ?)"
+            )
+            params.extend([like] * 10)
+        if protocol:
+            where.append("protocol = ?")
+            params.append(protocol.lower())
+        if status:
+            where.append("status = ?")
+            params.append(status.lower())
+        if anonymity:
+            where.append("anonymity = ?")
+            params.append(anonymity.lower())
+        if residential:
+            if residential == "residential_any":
+                where.append("residential_type IN ('residential','isp','mobile')")
+            else:
+                where.append("residential_type = ?")
+                params.append(residential.lower())
+        if source:
+            where.append("source_id = ?")
+            params.append(source)
+        if origin in ("public", "subscription"):
+            where.append("COALESCE(origin, 'public') = ?")
+            params.append(origin)
+        if country:
+            where.append("UPPER(COALESCE(country_code, '')) = ?")
+            params.append(country.strip().upper())
+
+        where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+        order_map = {
+            "latency_asc": "CASE status WHEN 'valid' THEN 0 WHEN 'pending' THEN 1 WHEN 'expired' THEN 2 ELSE 3 END, COALESCE(latency_ms, 999999) ASC, id DESC",
+            "latency_desc": "COALESCE(latency_ms, -1) DESC, id DESC",
+            "recent": "COALESCE(last_checked_at, last_seen_at) DESC, id DESC",
+            "source": "source_id ASC, COALESCE(latency_ms, 999999) ASC",
+        }
+        order_sql = order_map.get(sort, order_map["latency_asc"])
+
+        with self._lock:
+            total = int(
+                self._conn.execute(f"SELECT COUNT(*) FROM proxies {where_sql}", params).fetchone()[0]
+            )
+            rows = self._conn.execute(
+                f"SELECT * FROM proxies {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+                [*params, max(1, min(5000, limit)), max(0, offset)],
+            ).fetchall()
+        return [dict(r) for r in rows], total
+
+    def get_proxy_detail(self, proxy_id: int) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM proxies WHERE id = ?", (proxy_id,)).fetchone()
+            if row is None:
+                return None
+            hist = self._conn.execute(
+                "SELECT checked_at, ok, latency_ms, exit_ip, anonymity, error FROM probe_history WHERE proxy_id = ? ORDER BY id DESC LIMIT 20",
+                (proxy_id,),
+            ).fetchall()
+        d = dict(row)
+        d["history"] = [dict(h) for h in hist]
+        return d
+
+    def get_distinct_sources_in_db(self) -> list[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT source_id FROM proxies ORDER BY source_id ASC"
+            ).fetchall()
+        return [str(r["source_id"]) for r in rows]
+
+    # ---------- Encrypted nodes / Mihomo bridge ports ----------
+    def get_encrypted_nodes(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM proxies
+                WHERE raw_config IS NOT NULL AND raw_config != ''
+                ORDER BY id ASC
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def set_bridge_ports(self, port_map: dict[int, int]) -> None:
+        with self._lock:
+            self._conn.execute("UPDATE proxies SET bridge_port = NULL WHERE raw_config IS NOT NULL")
+            for pid, port in port_map.items():
+                self._conn.execute(
+                    "UPDATE proxies SET bridge_port = ? WHERE id = ?",
+                    (int(port), int(pid)),
+                )
+            self._conn.commit()
+
+    def delete_proxies_by_source(self, source_id: str) -> int:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM proxies WHERE source_id = ?", (source_id,))
+            self._conn.commit()
+            return cur.rowcount or 0
+
+    def count_failed_proxies(self, origin: str = "public", source: str = "") -> int:
+        where = ["status = 'failed'"]
+        params: list[Any] = []
+        if origin in ("public", "subscription"):
+            where.append("COALESCE(origin, 'public') = ?")
+            params.append(origin)
+        if source:
+            where.append("source_id = ?")
+            params.append(source)
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT COUNT(*) FROM proxies WHERE {' AND '.join(where)}", params
+            ).fetchone()
+        return int(row[0] or 0)
+
+    def delete_failed_proxies(self, origin: str = "public", source: str = "") -> int:
+        where = ["status = 'failed'"]
+        params: list[Any] = []
+        if origin in ("public", "subscription"):
+            where.append("COALESCE(origin, 'public') = ?")
+            params.append(origin)
+        if source:
+            where.append("source_id = ?")
+            params.append(source)
+        with self._lock:
+            cur = self._conn.execute(
+                f"DELETE FROM proxies WHERE {' AND '.join(where)}", params
+            )
+            self._conn.commit()
+            return cur.rowcount or 0
+
+    # ---------- Subscriptions ----------
+    def list_subscriptions(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM subscriptions ORDER BY id ASC"
+            ).fetchall()
+            counts = {
+                r["source_id"]: {"total": int(r["total"]), "valid": int(r["valid"] or 0)}
+                for r in self._conn.execute(
+                    "SELECT source_id, COUNT(*) total, SUM(CASE WHEN status='valid' THEN 1 ELSE 0 END) valid FROM proxies WHERE origin='subscription' GROUP BY source_id"
+                ).fetchall()
+            }
+        out = []
+        for r in rows:
+            d = dict(r)
+            sid = f"sub:{d['name']}"
+            cnt = counts.get(sid, {"total": 0, "valid": 0})
+            d["source_id"] = sid
+            d["db_total"] = cnt["total"]
+            d["db_valid"] = cnt["valid"]
+            out.append(d)
+        return out
+
+    def upsert_subscription(self, name: str, url: str, enabled: bool = True) -> dict[str, Any]:
+        ts = now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO subscriptions (name, url, enabled, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET
+                    url = CASE WHEN excluded.url != '' THEN excluded.url ELSE subscriptions.url END,
+                    enabled = excluded.enabled
+                """,
+                (name.strip(), url.strip(), 1 if enabled else 0, ts),
+            )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM subscriptions WHERE name = ?", (name.strip(),)).fetchone()
+        return dict(row)
+
+    def get_subscription(self, sub_id: int) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM subscriptions WHERE id = ?", (sub_id,)).fetchone()
+        return dict(row) if row else None
+
+    def record_subscription_result(self, sub_id: int, ok: bool, count: int, error: str | None = None) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE subscriptions SET
+                    last_updated_at = ?, last_ok = ?, last_count = ?, last_error = ?
+                WHERE id = ?
+                """,
+                (now_iso(), 1 if ok else 0, int(count), error, sub_id),
+            )
+            self._conn.commit()
+
+    def delete_subscription(self, sub_id: int) -> tuple[bool, Optional[str]]:
+        sub = self.get_subscription(sub_id)
+        if not sub:
+            return False, None
+        sid = f"sub:{sub['name']}"
+        with self._lock:
+            self._conn.execute("DELETE FROM proxies WHERE source_id = ?", (sid,))
+            self._conn.execute("DELETE FROM subscriptions WHERE id = ?", (sub_id,))
+            self._conn.commit()
+        return True, sid
+
+    # ---------- Gateways ----------
+    def list_gateways(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM gateways ORDER BY listen_port ASC").fetchall()
+        return [dict(r) for r in rows]
+
+    def get_gateway(self, gid: int) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM gateways WHERE id = ?", (gid,)).fetchone()
+        return dict(row) if row else None
+
+    def create_gateway(self, data: dict[str, Any]) -> dict[str, Any]:
+        ts = now_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO gateways (
+                    name, listen_host, listen_port, enabled, mode, origin_filter,
+                    protocol_filter, anonymity_filter, residential_filter, country_filter,
+                    source_filter, max_latency_ms, max_retries, pinned_proxy_id,
+                    rotate_interval_minutes, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(data.get("name") or f"端口 {data['listen_port']}").strip(),
+                    str(data.get("listen_host") or "127.0.0.1").strip(),
+                    int(data["listen_port"]),
+                    1 if data.get("enabled", True) else 0,
+                    str(data.get("mode") or "rotate").strip().lower(),
+                    str(data.get("origin_filter") or "all").strip().lower(),
+                    str(data.get("protocol_filter") or "").strip().lower(),
+                    str(data.get("anonymity_filter") or "").strip().lower(),
+                    str(data.get("residential_filter") or "").strip().lower(),
+                    str(data.get("country_filter") or "").strip().upper(),
+                    str(data.get("source_filter") or "").strip(),
+                    max(0, int(data.get("max_latency_ms") or 0)),
+                    max(1, min(8, int(data.get("max_retries") or 3))),
+                    int(data["pinned_proxy_id"]) if data.get("pinned_proxy_id") else None,
+                    max(0, int(data.get("rotate_interval_minutes") or 0)),
+                    ts,
+                ),
+            )
+            self._conn.commit()
+            gid = int(cur.lastrowid)
+        return self.get_gateway(gid) or {}
+
+    def update_gateway(self, gid: int, data: dict[str, Any]) -> Optional[dict[str, Any]]:
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE gateways SET
+                    name = ?, listen_host = ?, listen_port = ?, mode = ?,
+                    origin_filter = ?, protocol_filter = ?, anonymity_filter = ?,
+                    residential_filter = ?, country_filter = ?, source_filter = ?,
+                    max_latency_ms = ?, max_retries = ?, pinned_proxy_id = ?,
+                    rotate_interval_minutes = ?
+                WHERE id = ?
+                """,
+                (
+                    str(data.get("name") or f"端口 {data['listen_port']}").strip(),
+                    str(data.get("listen_host") or "127.0.0.1").strip(),
+                    int(data["listen_port"]),
+                    str(data.get("mode") or "rotate").strip().lower(),
+                    str(data.get("origin_filter") or "all").strip().lower(),
+                    str(data.get("protocol_filter") or "").strip().lower(),
+                    str(data.get("anonymity_filter") or "").strip().lower(),
+                    str(data.get("residential_filter") or "").strip().lower(),
+                    str(data.get("country_filter") or "").strip().upper(),
+                    str(data.get("source_filter") or "").strip(),
+                    max(0, int(data.get("max_latency_ms") or 0)),
+                    max(1, min(8, int(data.get("max_retries") or 3))),
+                    int(data["pinned_proxy_id"]) if data.get("pinned_proxy_id") else None,
+                    max(0, int(data.get("rotate_interval_minutes") or 0)),
+                    gid,
+                ),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+        return self.get_gateway(gid)
+
+    def set_gateway_enabled(self, gid: int, enabled: bool) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE gateways SET enabled = ? WHERE id = ?",
+                (1 if enabled else 0, gid),
+            )
+            self._conn.commit()
+
+    def delete_gateway(self, gid: int) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM gateways WHERE id = ?", (gid,))
+            self._conn.commit()
+            return (cur.rowcount or 0) > 0
+
+    def query_gateway_candidates(self, cfg: dict[str, Any]) -> list[dict[str, Any]]:
+        where = ["status = 'valid'"]
+        params: list[Any] = []
+        if str(cfg.get("mode") or "").lower() == "pinned" and cfg.get("pinned_proxy_id"):
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT * FROM proxies WHERE id = ?", (int(cfg["pinned_proxy_id"]),)
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+        origin = str(cfg.get("origin_filter") or "all").lower()
+        if origin in ("public", "subscription"):
+            where.append("COALESCE(origin, 'public') = ?")
+            params.append(origin)
+        proto_f = str(cfg.get("protocol_filter") or "").strip().lower()
+        if proto_f:
+            plist = [x.strip() for x in proto_f.split(",") if x.strip()]
+            if plist:
+                where.append(f"protocol IN ({','.join('?' for _ in plist)})")
+                params.extend(plist)
+        anon_f = str(cfg.get("anonymity_filter") or "").strip().lower()
+        if anon_f:
+            where.append("anonymity = ?")
+            params.append(anon_f)
+        res_f = str(cfg.get("residential_filter") or "").strip().lower()
+        if res_f:
+            if res_f == "residential_any":
+                where.append("residential_type IN ('residential','isp','mobile')")
+            else:
+                where.append("residential_type = ?")
+                params.append(res_f)
+        country_f = str(cfg.get("country_filter") or "").strip().upper()
+        if country_f:
+            clist = [x.strip() for x in country_f.split(",") if x.strip()]
+            if clist:
+                where.append(f"UPPER(COALESCE(country_code,'')) IN ({','.join('?' for _ in clist)})")
+                params.extend(clist)
+        src_f = str(cfg.get("source_filter") or "").strip()
+        if src_f:
+            slist = [x.strip() for x in src_f.split(",") if x.strip()]
+            if slist:
+                where.append(f"source_id IN ({','.join('?' for _ in slist)})")
+                params.extend(slist)
+        max_lat = int(cfg.get("max_latency_ms") or 0)
+        if max_lat > 0:
+            where.append("latency_ms IS NOT NULL AND latency_ms <= ?")
+            params.append(max_lat)
+
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM proxies WHERE {' AND '.join(where)} ORDER BY COALESCE(latency_ms, 999999) ASC, id DESC LIMIT 200",
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_gateway_filter_meta(self) -> dict[str, Any]:
+        with self._lock:
+            countries = self._conn.execute(
+                """
+                SELECT UPPER(country_code) cc,
+                       MAX(COALESCE(country_name, '')) cn,
+                       SUM(CASE WHEN status='valid' THEN 1 ELSE 0 END) valid_all,
+                       SUM(CASE WHEN status='valid' AND COALESCE(origin,'public')='public' THEN 1 ELSE 0 END) valid_public,
+                       SUM(CASE WHEN status='valid' AND origin='subscription' THEN 1 ELSE 0 END) valid_sub,
+                       COUNT(*) total
+                FROM proxies
+                WHERE country_code IS NOT NULL AND country_code != ''
+                GROUP BY UPPER(country_code)
+                ORDER BY valid_public DESC, valid_all DESC, total DESC
+                LIMIT 80
+                """
+            ).fetchall()
+            protocols = self._conn.execute(
+                """
+                SELECT protocol,
+                       SUM(CASE WHEN status='valid' THEN 1 ELSE 0 END) valid_all,
+                       SUM(CASE WHEN status='valid' AND COALESCE(origin,'public')='public' THEN 1 ELSE 0 END) valid_public,
+                       SUM(CASE WHEN status='valid' AND origin='subscription' THEN 1 ELSE 0 END) valid_sub
+                FROM proxies
+                GROUP BY protocol
+                ORDER BY valid_all DESC, protocol ASC
+                """
+            ).fetchall()
+            sources = self._conn.execute(
+                """
+                SELECT source_id,
+                       COALESCE(origin,'public') origin,
+                       SUM(CASE WHEN status='valid' THEN 1 ELSE 0 END) valid,
+                       COUNT(*) total
+                FROM proxies
+                GROUP BY source_id
+                ORDER BY valid DESC, source_id ASC
+                """
+            ).fetchall()
+            pinned_sub = self._conn.execute(
+                """
+                SELECT id, source_id, COALESCE(origin,'public') origin, protocol, host, port,
+                       node_name, status, latency_ms, country_code, residential_type
+                FROM proxies
+                WHERE origin = 'subscription'
+                   OR id IN (SELECT pinned_proxy_id FROM gateways WHERE pinned_proxy_id IS NOT NULL)
+                ORDER BY CASE status WHEN 'valid' THEN 0 WHEN 'pending' THEN 1 WHEN 'expired' THEN 2 ELSE 3 END,
+                         COALESCE(latency_ms, 999999) ASC, id DESC
+                LIMIT 500
+                """
+            ).fetchall()
+            pinned_pub = self._conn.execute(
+                """
+                SELECT id, source_id, COALESCE(origin,'public') origin, protocol, host, port,
+                       node_name, status, latency_ms, country_code, residential_type
+                FROM proxies
+                WHERE COALESCE(origin,'public') = 'public' AND status = 'valid'
+                ORDER BY COALESCE(latency_ms, 999999) ASC, id DESC
+                LIMIT 120
+                """
+            ).fetchall()
+        seen_pid: set[int] = set()
+        pinned_nodes: list[dict[str, Any]] = []
+        for r in list(pinned_sub) + list(pinned_pub):
+            pid = int(r["id"])
+            if pid in seen_pid:
+                continue
+            seen_pid.add(pid)
+            pinned_nodes.append(dict(r))
+        return {
+            "countries": [dict(r) for r in countries],
+            "protocols": [dict(r) for r in protocols],
+            "sources": [dict(r) for r in sources],
+            "pinned_nodes": pinned_nodes,
+        }

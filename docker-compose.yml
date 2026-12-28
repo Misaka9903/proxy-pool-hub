@@ -1,0 +1,27 @@
+services:
+  residential-proxy-pool:
+    image: python:3.11-slim
+    container_name: residential-proxy-pool
+    restart: unless-stopped
+    working_dir: /app
+    command: ["sh", "/app/entrypoint.sh"]
+    environment:
+      - TZ=Asia/Shanghai
+      - RPP_HOST=0.0.0.0
+      - RPP_PORT=8765
+      - RPP_GATEWAY_LISTEN_HOST=0.0.0.0
+      - PYTHONPATH=/app/data/pydeps
+      - PYTHONUNBUFFERED=1
+    volumes:
+      - ./:/app:rw
+    networks:
+      docker_lan_net:
+        ipv4_address: 192.168.100.70  # 替换为你的局域网空闲 IP
+      proxy_internal:
+        ipv4_address: 172.30.0.10  # 替换为你的内部桥接空闲 IP
+
+networks:
+  docker_lan_net:
+    external: true
+  proxy_internal:
+    external: true
