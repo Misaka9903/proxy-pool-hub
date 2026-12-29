@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hmac
 import ipaddress
 import os
 import random
@@ -234,6 +235,8 @@ class GatewayRuntime:
         self.last_test_type: str = ""
         self.last_test_at: str = ""
         self.last_test_error: str = ""
+        self.consecutive_failures: int = 0
+        self.using_fallback: bool = False
 
     def _add_up(self, n: int) -> None:
         self.bytes_up += n
@@ -324,6 +327,8 @@ class GatewayRuntime:
             "last_test_type": self.last_test_type,
             "last_test_at": self.last_test_at,
             "last_test_error": self.last_test_error,
+            "consecutive_failures": self.consecutive_failures,
+            "using_fallback": self.using_fallback,
         }
 
     def rotate_now(self) -> tuple[bool, str]:
@@ -396,9 +401,22 @@ class GatewayRuntime:
         if mode == "pinned":
             pin = self.cfg.get("pinned_proxy_id")
             if pin:
+                pin_id = int(pin)
                 for c in cands:
-                    if int(c["id"]) == int(pin):
+                    if int(c["id"]) == pin_id:
+                        if self.using_fallback:
+                            self.using_fallback = False
+                            rec_ip = str(c.get("exit_ip") or c.get("host") or "")
+                            self._record_ip_change(rec_ip, _upstream_label(c), "主节点恢复切回", ok=True, force=True)
                         return c
+                if self.cfg.get("pinned_fallback") and cands:
+                    backup = cands[0]
+                    if not self.using_fallback:
+                        self.using_fallback = True
+                        b_ip = str(backup.get("exit_ip") or backup.get("host") or "")
+                        self._record_ip_change(b_ip, _upstream_label(backup), "主备故障切换", ok=True, force=True)
+                        self.manager.log("WARN", f"网关 [{self.cfg.get('name')}] 主节点暂不可用，已自动切到备援：{_upstream_label(backup)}")
+                    return backup
             return None
 
         if mode in ("sticky", "session"):
@@ -434,6 +452,13 @@ class GatewayRuntime:
         self.rr_index += 1
         return cands[idx]
 
+    def _record_success(self) -> None:
+        self.consecutive_failures = 0
+
+    def _record_failure(self, err: str) -> None:
+        self.consecutive_failures += 1
+        self.manager.maybe_alert_gateway(self, err)
+
     def mark_failure(self, proxy_id: int, err: str, session_id: Optional[str] = None) -> None:
         self.cooldown[proxy_id] = time.time() + 60.0
         if self.sticky_id == proxy_id:
@@ -466,17 +491,37 @@ class GatewayRuntime:
             except Exception:
                 pass
 
-    def _extract_http_session_id(self, headers: list[tuple[str, str]]) -> Optional[str]:
+    def _extract_http_basic_auth(self, headers: list[tuple[str, str]]) -> tuple[Optional[str], Optional[str]]:
         for k, v in headers:
             if k.lower() == "proxy-authorization" and v.lower().startswith("basic "):
                 try:
                     raw = base64.b64decode(v.split(" ", 1)[1].strip()).decode("utf-8", "replace")
-                    user = raw.split(":", 1)[0].strip()
-                    if user:
-                        return user[:64]
+                    if ":" in raw:
+                        u, p = raw.split(":", 1)
+                        return u.strip(), p
+                    return raw.strip(), ""
                 except Exception:
-                    return None
-        return None
+                    return None, None
+        return None, None
+
+    def _check_proxy_auth(self, user: Optional[str], pwd: Optional[str]) -> tuple[bool, Optional[str]]:
+        """Validate optional gateway Basic/SOCKS5 auth. Returns (allowed, session_id)."""
+        auth = self.manager.get_proxy_auth()
+        if not auth.get("enabled"):
+            sid = user[:64] if user else None
+            return True, sid
+        expected_u = str(auth.get("username") or "")
+        expected_p = str(auth.get("password") or "")
+        if user is None or pwd is None:
+            return False, None
+        if not hmac.compare_digest(pwd, expected_p):
+            return False, None
+        if hmac.compare_digest(user, expected_u):
+            return True, None
+        prefix = f"{expected_u}-sess-"
+        if user.startswith(prefix) and len(user) > len(prefix):
+            return True, user[len(prefix):][:64]
+        return False, None
 
     async def _dial_tunnel_with_retry(
         self, target_host: str, target_port: int, session_id: Optional[str] = None
@@ -509,7 +554,31 @@ class GatewayRuntime:
         nmethods = (await asyncio.wait_for(r.readexactly(1), timeout=10.0))[0]
         methods = await asyncio.wait_for(r.readexactly(nmethods), timeout=10.0)
         session_id: Optional[str] = None
-        if 0x02 in methods:
+        auth_cfg = self.manager.get_proxy_auth()
+        if auth_cfg.get("enabled"):
+            if 0x02 not in methods:
+                w.write(b"\x05\xff")
+                await w.drain()
+                self.blocked_requests += 1
+                return
+            w.write(b"\x05\x02")
+            await w.drain()
+            ver_ulen = await asyncio.wait_for(r.readexactly(2), timeout=10.0)
+            user_b = await asyncio.wait_for(r.readexactly(ver_ulen[1]), timeout=10.0)
+            plen = (await asyncio.wait_for(r.readexactly(1), timeout=10.0))[0]
+            pwd_b = await asyncio.wait_for(r.readexactly(plen), timeout=10.0) if plen > 0 else b""
+            user_s = user_b.decode("utf-8", "replace").strip()
+            pwd_s = pwd_b.decode("utf-8", "replace")
+            ok_auth, session_id = self._check_proxy_auth(user_s, pwd_s)
+            if not ok_auth:
+                w.write(b"\x01\x01")
+                await w.drain()
+                self.blocked_requests += 1
+                self.last_error = "SOCKS5 auth failed"
+                return
+            w.write(b"\x01\x00")
+            await w.drain()
+        elif 0x02 in methods:
             w.write(b"\x05\x02")
             await w.drain()
             ver_ulen = await asyncio.wait_for(r.readexactly(2), timeout=10.0)
@@ -561,11 +630,13 @@ class GatewayRuntime:
             w.write(b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")
             await w.drain()
             self.failed_requests += 1
+            self._record_failure(self.last_error)
             return
 
         w.write(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
         await w.drain()
         self.success_requests += 1
+        self._record_success()
         await asyncio.gather(
             _pipe_streams(r, up_w, on_bytes=self._add_up),
             _pipe_streams(up_r, w, on_bytes=self._add_down),
@@ -594,7 +665,18 @@ class GatewayRuntime:
             if k.lower() == "content-length" and v.isdigit():
                 content_len = min(int(v), 4 * 1024 * 1024)
 
-        session_id = self._extract_http_session_id(headers)
+        auth_user, auth_pwd = self._extract_http_basic_auth(headers)
+        ok_auth, session_id = self._check_proxy_auth(auth_user, auth_pwd)
+        if not ok_auth:
+            self.blocked_requests += 1
+            self.last_error = "HTTP 407 auth required"
+            w.write(
+                b'HTTP/1.1 407 Proxy Authentication Required\r\n'
+                b'Proxy-Authenticate: Basic realm="ProxyPoolHub"\r\n'
+                b'Content-Length: 0\r\nConnection: close\r\n\r\n'
+            )
+            await w.drain()
+            return
 
         if method == "CONNECT":
             if ":" in target:
@@ -614,10 +696,12 @@ class GatewayRuntime:
                 w.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 await w.drain()
                 self.failed_requests += 1
+                self._record_failure(self.last_error)
                 return
             w.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             await w.drain()
             self.success_requests += 1
+            self._record_success()
             await asyncio.gather(
                 _pipe_streams(r, up_w, on_bytes=self._add_up),
                 _pipe_streams(up_r, w, on_bytes=self._add_down),
@@ -656,6 +740,7 @@ class GatewayRuntime:
                 self.last_exit_ip = str(cand.get("exit_ip") or cand.get("host") or "")
                 self.last_error = ""
                 self.success_requests += 1
+                self._record_success()
                 await _pipe_streams(up_r, w, on_bytes=self._add_down)
                 try:
                     up_w.close()
@@ -669,6 +754,7 @@ class GatewayRuntime:
 
         self.failed_requests += 1
         self.last_error = last_err[:160]
+        self._record_failure(self.last_error)
         w.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         await w.drain()
 
@@ -676,9 +762,17 @@ class GatewayRuntime:
 class GatewayManager:
     """Runs multiple fixed local proxy gateways inside a dedicated asyncio event loop thread."""
 
-    def __init__(self, db: ProxyDatabase, log_fn: Callable[[str, str], None]):
+    def __init__(
+        self,
+        db: ProxyDatabase,
+        log_fn: Callable[[str, str], None],
+        auth_provider: Optional[Callable[[], dict[str, Any]]] = None,
+        on_alert: Optional[Callable[[str, str, str, int], None]] = None,
+    ):
         self.db = db
         self.log = log_fn
+        self._auth_provider = auth_provider
+        self._on_alert = on_alert
         self._lock = threading.RLock()
         self._runtimes: dict[int, GatewayRuntime] = {}
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -686,6 +780,26 @@ class GatewayManager:
         self._thread = threading.Thread(target=self._loop_main, name="proxy-gateways", daemon=True)
         self._thread.start()
         self._ready.wait(timeout=3.0)
+
+    def get_proxy_auth(self) -> dict[str, Any]:
+        if self._auth_provider:
+            try:
+                return self._auth_provider() or {"enabled": False}
+            except Exception:
+                return {"enabled": False}
+        return {"enabled": False}
+
+    def maybe_alert_gateway(self, rt: GatewayRuntime, err: str) -> None:
+        if self._on_alert:
+            try:
+                self._on_alert(
+                    f"gw_fail:{rt.gid}",
+                    f"出口网关异常：{rt.cfg.get('name')} (:{rt.cfg.get('listen_port')})",
+                    f"连续失败 {rt.consecutive_failures} 次\n最近错误：{err}",
+                    rt.consecutive_failures,
+                )
+            except Exception:
+                pass
 
     def _loop_main(self) -> None:
         loop = asyncio.new_event_loop()
@@ -836,7 +950,12 @@ class GatewayManager:
         dial_host = str(cfg.get("listen_host") or "127.0.0.1")
         if dial_host in ("0.0.0.0", "::", "*"):
             dial_host = "127.0.0.1"
-        proxy_url = f"http://{dial_host}:{cfg['listen_port']}"
+        auth_cfg = self.get_proxy_auth()
+        if auth_cfg.get("enabled") and auth_cfg.get("username"):
+            from urllib.parse import quote as _q
+            proxy_url = f"http://{_q(str(auth_cfg['username']), safe='')}:{_q(str(auth_cfg.get('password') or ''), safe='')}@{dial_host}:{cfg['listen_port']}"
+        else:
+            proxy_url = f"http://{dial_host}:{cfg['listen_port']}"
         opener = _ureq.build_opener(_ureq.ProxyHandler({"http": proxy_url, "https": proxy_url}))
         t0 = time.perf_counter()
         now_s = time.strftime("%H:%M:%S")

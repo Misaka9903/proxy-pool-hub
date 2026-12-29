@@ -69,12 +69,28 @@ def make_handler(manager: PoolManager, web_dir: Path):
             # Keep console quiet during normal polling
             return
 
-        def _send_json(self, payload: Any, status: int = 200) -> None:
+        def _get_session_cookie(self) -> str:
+            raw_cookie = self.headers.get("Cookie", "")
+            for part in raw_cookie.split(";"):
+                if "=" in part:
+                    k, v = part.strip().split("=", 1)
+                    if k.strip() == "rpp_session":
+                        return v.strip()
+            return ""
+
+        def _is_authorized(self) -> bool:
+            if not manager.is_panel_auth_enabled():
+                return True
+            return manager.verify_session_token(self._get_session_cookie())
+
+        def _send_json(self, payload: Any, status: int = 200, set_cookie: str | None = None) -> None:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
+            if set_cookie is not None:
+                self.send_header("Set-Cookie", set_cookie)
             self.end_headers()
             self.wfile.write(raw)
 
@@ -113,6 +129,23 @@ def make_handler(manager: PoolManager, web_dir: Path):
                 return vals[0] if vals else default
 
             try:
+                if path == "/api/auth/status":
+                    req = manager.is_panel_auth_enabled()
+                    authed = (not req) or self._is_authorized()
+                    self._send_json({"auth_required": req, "authenticated": authed})
+                    return
+
+                if path.startswith("/api/") and not self._is_authorized():
+                    self._send_json({"ok": False, "error": "unauthorized", "auth_required": True}, 401)
+                    return
+
+                if path == "/api/settings":
+                    self._send_json({
+                        "notify": manager.get_notify_config(redact=True),
+                        "auth": manager.get_auth_view(),
+                    })
+                    return
+
                 if path == "/api/state":
                     self._send_json(manager.get_state())
                     return
@@ -133,6 +166,10 @@ def make_handler(manager: PoolManager, web_dir: Path):
                 if path == "/api/proxies":
                     limit = int(qval("limit", "200"))
                     offset = int(qval("offset", "0"))
+                    try:
+                        max_latency = max(0, int(qval("max_latency", "0") or 0))
+                    except ValueError:
+                        max_latency = 0
                     rows, total = manager.db.query_proxies(
                         q=qval("q"),
                         protocol=qval("protocol"),
@@ -142,6 +179,7 @@ def make_handler(manager: PoolManager, web_dir: Path):
                         source=qval("source"),
                         origin=qval("origin"),
                         country=qval("country"),
+                        max_latency=max_latency,
                         limit=limit,
                         offset=offset,
                         sort=qval("sort", "latency_asc"),
@@ -173,6 +211,10 @@ def make_handler(manager: PoolManager, web_dir: Path):
                     status_filter = "" if scope == "filtered" else "valid"
                     if scope == "filtered" and qval("status"):
                         status_filter = qval("status")
+                    try:
+                        max_latency = max(0, int(qval("max_latency", "0") or 0))
+                    except ValueError:
+                        max_latency = 0
                     rows, _ = manager.db.query_proxies(
                         q=qval("q"),
                         protocol=qval("protocol"),
@@ -182,6 +224,7 @@ def make_handler(manager: PoolManager, web_dir: Path):
                         source=qval("source"),
                         origin=qval("origin"),
                         country=qval("country"),
+                        max_latency=max_latency,
                         limit=5000,
                         sort=qval("sort", "latency_asc"),
                     )
@@ -190,11 +233,13 @@ def make_handler(manager: PoolManager, web_dir: Path):
                     return
 
                 if path == "/api/gateways":
+                    pa = manager.get_proxy_auth_runtime()
                     self._send_json({
                         "gateways": manager.gateways.list_status(),
                         "mihomo": manager.bridge.status(),
                         "meta": manager.db.get_gateway_filter_meta(),
                         "endpoints": _get_gateway_endpoints(),
+                        "proxy_auth": {"enabled": bool(pa.get("enabled")), "username": str(pa.get("username") or "")},
                     })
                     return
 
@@ -235,6 +280,50 @@ def make_handler(manager: PoolManager, web_dir: Path):
             parsed = urlparse(self.path)
             path = parsed.path
             try:
+                if path == "/api/auth/login":
+                    body = self._read_json_body()
+                    pwd = str(body.get("password") or "")
+                    if not manager.verify_panel_password(pwd):
+                        self._send_json({"ok": False, "message": "密码错误"}, 401)
+                        return
+                    tok = manager.create_session_token()
+                    ck = f"rpp_session={tok}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000" if tok else "rpp_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
+                    self._send_json({"ok": True, "message": "登录成功"}, 200, set_cookie=ck)
+                    return
+
+                if path == "/api/auth/logout":
+                    self._send_json(
+                        {"ok": True, "message": "已退出登录"},
+                        200,
+                        set_cookie="rpp_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
+                    )
+                    return
+
+                if path.startswith("/api/") and not self._is_authorized():
+                    self._send_json({"ok": False, "error": "unauthorized", "auth_required": True}, 401)
+                    return
+
+                if path == "/api/settings/notify":
+                    body = self._read_json_body()
+                    ok, msg, cfg = manager.save_notify_config(body)
+                    self._send_json({"ok": ok, "message": msg, "notify": cfg}, 200 if ok else 400)
+                    return
+
+                if path == "/api/settings/notify/test":
+                    body = self._read_json_body()
+                    ok, msg = manager.test_notify(override=body if body else None)
+                    self._send_json({"ok": ok, "message": msg}, 200)
+                    return
+
+                if path == "/api/settings/auth":
+                    body = self._read_json_body()
+                    ok, msg, view, new_tok = manager.save_auth_config(body)
+                    ck = None
+                    if ok:
+                        ck = f"rpp_session={new_tok}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000" if new_tok else "rpp_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
+                    self._send_json({"ok": ok, "message": msg, "auth": view}, 200 if ok else 400, set_cookie=ck)
+                    return
+
                 if path == "/api/proxies/test":
                     body = self._read_json_body()
                     pid = int(body.get("id") or 0)
@@ -249,12 +338,20 @@ def make_handler(manager: PoolManager, web_dir: Path):
                     body = self._read_json_body()
                     origin = str(body.get("origin") or "public").strip().lower()
                     source = str(body.get("source") or "").strip()
+                    include_expired = bool(body.get("include_expired", True))
                     if bool(body.get("dry_run")):
                         eff_origin = "subscription" if source.startswith("sub:") else (origin if origin in ("public", "subscription", "all") else "public")
-                        cnt = manager.db.count_failed_proxies(origin=eff_origin, source=source)
-                        self._send_json({"ok": True, "count": cnt, "origin": eff_origin, "source": source})
+                        bd = manager.db.count_stale_breakdown(origin=eff_origin, source=source, include_expired=include_expired)
+                        self._send_json({
+                            "ok": True,
+                            "count": bd["total"],
+                            "failed_count": bd["failed"],
+                            "expired_count": bd["expired"],
+                            "origin": eff_origin,
+                            "source": source,
+                        })
                         return
-                    deleted, msg = manager.clear_failed_proxies(origin=origin, source=source)
+                    deleted, msg = manager.clear_failed_proxies(origin=origin, source=source, include_expired=include_expired)
                     self._send_json({"ok": True, "deleted": deleted, "message": msg})
                     return
 

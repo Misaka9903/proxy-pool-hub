@@ -174,6 +174,7 @@ class ProxyDatabase:
                 max_latency_ms INTEGER NOT NULL DEFAULT 0,
                 max_retries INTEGER NOT NULL DEFAULT 3,
                 pinned_proxy_id INTEGER,
+                pinned_fallback INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
             """
@@ -265,10 +266,12 @@ class ProxyDatabase:
         # - subscription nodes isolate per source_id so overlapping subscriptions NEVER overwrite each other
         self._conn.execute("DROP INDEX IF EXISTS uq_proxies_entry")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_proxies_origin ON proxies(origin)")
-        # Safe migration for gateways.rotate_interval_minutes
+        # Safe migration for gateways.rotate_interval_minutes & pinned_fallback
         gw_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(gateways)").fetchall()}
         if "rotate_interval_minutes" not in gw_cols:
             self._conn.execute("ALTER TABLE gateways ADD COLUMN rotate_interval_minutes INTEGER NOT NULL DEFAULT 0")
+        if "pinned_fallback" not in gw_cols:
+            self._conn.execute("ALTER TABLE gateways ADD COLUMN pinned_fallback INTEGER NOT NULL DEFAULT 0")
         self._conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_proxies_public ON proxies(protocol, host, port) WHERE COALESCE(origin, 'public') = 'public'"
         )
@@ -950,10 +953,21 @@ class ProxyDatabase:
         source: str = "",
         origin: str = "",
         country: str = "",
+        max_latency: int = 0,
         limit: int = 200,
         offset: int = 0,
         sort: str = "latency_asc",
     ) -> tuple[list[dict[str, Any]], int]:
+        def _split_csv(val: str, transform) -> list[str]:
+            out: list[str] = []
+            seen: set[str] = set()
+            for part in str(val or "").split(","):
+                item = transform(part.strip())
+                if item and item not in seen:
+                    seen.add(item)
+                    out.append(item)
+            return out
+
         where: list[str] = []
         params: list[Any] = []
         if q:
@@ -962,35 +976,68 @@ class ProxyDatabase:
                 "(host LIKE ? OR CAST(port AS TEXT) LIKE ? OR source_id LIKE ? OR COALESCE(node_name,'') LIKE ? OR COALESCE(exit_ip,'') LIKE ? OR COALESCE(country_name,'') LIKE ? OR COALESCE(country_code,'') LIKE ? OR COALESCE(city,'') LIKE ? OR COALESCE(org,'') LIKE ? OR COALESCE(notes,'') LIKE ?)"
             )
             params.extend([like] * 10)
-        if protocol:
-            where.append("protocol = ?")
-            params.append(protocol.lower())
-        if status:
-            where.append("status = ?")
-            params.append(status.lower())
-        if anonymity:
-            where.append("anonymity = ?")
-            params.append(anonymity.lower())
-        if residential:
-            if residential == "residential_any":
-                where.append("residential_type IN ('residential','isp','mobile')")
-            else:
-                where.append("residential_type = ?")
-                params.append(residential.lower())
-        if source:
-            where.append("source_id = ?")
-            params.append(source)
+        protos = _split_csv(protocol, str.lower)
+        if protos:
+            where.append(f"protocol IN ({','.join('?' for _ in protos)})")
+            params.extend(protos)
+        statuses = _split_csv(status, str.lower)
+        if statuses:
+            where.append(f"status IN ({','.join('?' for _ in statuses)})")
+            params.extend(statuses)
+        anons = _split_csv(anonymity, str.lower)
+        if anons:
+            where.append(f"anonymity IN ({','.join('?' for _ in anons)})")
+            params.extend(anons)
+        res_raw = _split_csv(residential, str.lower)
+        if res_raw:
+            res_vals: list[str] = []
+            for rv in res_raw:
+                if rv == "residential_any":
+                    for sub in ("residential", "isp", "mobile"):
+                        if sub not in res_vals:
+                            res_vals.append(sub)
+                elif rv not in res_vals:
+                    res_vals.append(rv)
+            where.append(f"residential_type IN ({','.join('?' for _ in res_vals)})")
+            params.extend(res_vals)
+        srcs = _split_csv(source, lambda s: s)
+        if srcs:
+            where.append(f"source_id IN ({','.join('?' for _ in srcs)})")
+            params.extend(srcs)
         if origin in ("public", "subscription"):
             where.append("COALESCE(origin, 'public') = ?")
             params.append(origin)
-        if country:
-            where.append("UPPER(COALESCE(country_code, '')) = ?")
-            params.append(country.strip().upper())
+        countries = _split_csv(country, str.upper)
+        if countries:
+            where.append(f"UPPER(COALESCE(country_code, '')) IN ({','.join('?' for _ in countries)})")
+            params.extend(countries)
+        try:
+            max_lat = int(max_latency or 0)
+        except (TypeError, ValueError):
+            max_lat = 0
+        if max_lat > 0:
+            where.append("latency_ms IS NOT NULL AND latency_ms <= ?")
+            params.append(max_lat)
 
         where_sql = f"WHERE {' AND '.join(where)}" if where else ""
         order_map = {
+            "default": "CASE status WHEN 'valid' THEN 0 WHEN 'pending' THEN 1 WHEN 'expired' THEN 2 ELSE 3 END, COALESCE(latency_ms, 999999) ASC, id DESC",
             "latency_asc": "CASE status WHEN 'valid' THEN 0 WHEN 'pending' THEN 1 WHEN 'expired' THEN 2 ELSE 3 END, COALESCE(latency_ms, 999999) ASC, id DESC",
-            "latency_desc": "COALESCE(latency_ms, -1) DESC, id DESC",
+            "latency_desc": "CASE WHEN latency_ms IS NULL THEN 1 ELSE 0 END, latency_ms DESC, id DESC",
+            "addr_asc": "LOWER(COALESCE(NULLIF(node_name,''), host)) ASC, port ASC, id DESC",
+            "addr_desc": "LOWER(COALESCE(NULLIF(node_name,''), host)) DESC, port DESC, id DESC",
+            "proto_asc": "protocol ASC, COALESCE(latency_ms, 999999) ASC, id DESC",
+            "proto_desc": "protocol DESC, COALESCE(latency_ms, 999999) ASC, id DESC",
+            "status_asc": "CASE status WHEN 'valid' THEN 0 WHEN 'pending' THEN 1 WHEN 'expired' THEN 2 ELSE 3 END ASC, COALESCE(latency_ms, 999999) ASC, id DESC",
+            "status_desc": "CASE status WHEN 'valid' THEN 0 WHEN 'pending' THEN 1 WHEN 'expired' THEN 2 ELSE 3 END DESC, COALESCE(latency_ms, 999999) ASC, id DESC",
+            "anon_asc": "CASE anonymity WHEN 'elite' THEN 0 WHEN 'anonymous' THEN 1 WHEN 'transparent' THEN 2 ELSE 3 END ASC, COALESCE(latency_ms, 999999) ASC, id DESC",
+            "anon_desc": "CASE anonymity WHEN 'elite' THEN 0 WHEN 'anonymous' THEN 1 WHEN 'transparent' THEN 2 ELSE 3 END DESC, COALESCE(latency_ms, 999999) ASC, id DESC",
+            "res_asc": "CASE residential_type WHEN 'residential' THEN 0 WHEN 'isp' THEN 1 WHEN 'mobile' THEN 2 WHEN 'datacenter' THEN 3 ELSE 4 END ASC, COALESCE(latency_ms, 999999) ASC, id DESC",
+            "res_desc": "CASE residential_type WHEN 'residential' THEN 0 WHEN 'isp' THEN 1 WHEN 'mobile' THEN 2 WHEN 'datacenter' THEN 3 ELSE 4 END DESC, COALESCE(latency_ms, 999999) ASC, id DESC",
+            "exit_asc": "CASE WHEN COALESCE(country_code,'')='' THEN 1 ELSE 0 END, UPPER(COALESCE(country_code,'')) ASC, COALESCE(city,'') ASC, COALESCE(exit_ip,'') ASC, id DESC",
+            "exit_desc": "CASE WHEN COALESCE(country_code,'')='' THEN 1 ELSE 0 END, UPPER(COALESCE(country_code,'')) DESC, COALESCE(city,'') DESC, COALESCE(exit_ip,'') DESC, id DESC",
+            "source_asc": "source_id ASC, COALESCE(latency_ms, 999999) ASC, id DESC",
+            "source_desc": "source_id DESC, COALESCE(latency_ms, 999999) ASC, id DESC",
             "recent": "COALESCE(last_checked_at, last_seen_at) DESC, id DESC",
             "source": "source_id ASC, COALESCE(latency_ms, 999999) ASC",
         }
@@ -1054,8 +1101,8 @@ class ProxyDatabase:
             self._conn.commit()
             return cur.rowcount or 0
 
-    def count_failed_proxies(self, origin: str = "public", source: str = "") -> int:
-        where = ["status = 'failed'"]
+    def count_stale_breakdown(self, origin: str = "public", source: str = "", include_expired: bool = True) -> dict[str, int]:
+        where = ["status IN ('failed', 'expired')" if include_expired else "status = 'failed'"]
         params: list[Any] = []
         if origin in ("public", "subscription"):
             where.append("COALESCE(origin, 'public') = ?")
@@ -1065,12 +1112,24 @@ class ProxyDatabase:
             params.append(source)
         with self._lock:
             row = self._conn.execute(
-                f"SELECT COUNT(*) FROM proxies WHERE {' AND '.join(where)}", params
+                f"""
+                SELECT
+                    SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_cnt,
+                    SUM(CASE WHEN status = 'expired' THEN 1 ELSE 0 END) AS expired_cnt,
+                    COUNT(*) AS total_cnt
+                FROM proxies WHERE {' AND '.join(where)}
+                """,
+                params,
             ).fetchone()
-        return int(row[0] or 0)
+        f_cnt = int(row["failed_cnt"] or 0)
+        e_cnt = int(row["expired_cnt"] or 0) if include_expired else 0
+        return {"failed": f_cnt, "expired": e_cnt, "total": f_cnt + e_cnt}
 
-    def delete_failed_proxies(self, origin: str = "public", source: str = "") -> int:
-        where = ["status = 'failed'"]
+    def count_failed_proxies(self, origin: str = "public", source: str = "", include_expired: bool = True) -> int:
+        return self.count_stale_breakdown(origin=origin, source=source, include_expired=include_expired)["total"]
+
+    def delete_failed_proxies(self, origin: str = "public", source: str = "", include_expired: bool = True) -> int:
+        where = ["status IN ('failed', 'expired')" if include_expired else "status = 'failed'"]
         params: list[Any] = []
         if origin in ("public", "subscription"):
             where.append("COALESCE(origin, 'public') = ?")
@@ -1173,8 +1232,8 @@ class ProxyDatabase:
                     name, listen_host, listen_port, enabled, mode, origin_filter,
                     protocol_filter, anonymity_filter, residential_filter, country_filter,
                     source_filter, max_latency_ms, max_retries, pinned_proxy_id,
-                    rotate_interval_minutes, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    pinned_fallback, rotate_interval_minutes, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(data.get("name") or f"端口 {data['listen_port']}").strip(),
@@ -1191,6 +1250,7 @@ class ProxyDatabase:
                     max(0, int(data.get("max_latency_ms") or 0)),
                     max(1, min(8, int(data.get("max_retries") or 3))),
                     int(data["pinned_proxy_id"]) if data.get("pinned_proxy_id") else None,
+                    1 if data.get("pinned_fallback") else 0,
                     max(0, int(data.get("rotate_interval_minutes") or 0)),
                     ts,
                 ),
@@ -1208,7 +1268,7 @@ class ProxyDatabase:
                     origin_filter = ?, protocol_filter = ?, anonymity_filter = ?,
                     residential_filter = ?, country_filter = ?, source_filter = ?,
                     max_latency_ms = ?, max_retries = ?, pinned_proxy_id = ?,
-                    rotate_interval_minutes = ?
+                    pinned_fallback = ?, rotate_interval_minutes = ?
                 WHERE id = ?
                 """,
                 (
@@ -1225,6 +1285,7 @@ class ProxyDatabase:
                     max(0, int(data.get("max_latency_ms") or 0)),
                     max(1, min(8, int(data.get("max_retries") or 3))),
                     int(data["pinned_proxy_id"]) if data.get("pinned_proxy_id") else None,
+                    1 if data.get("pinned_fallback") else 0,
                     max(0, int(data.get("rotate_interval_minutes") or 0)),
                     gid,
                 ),
@@ -1252,11 +1313,37 @@ class ProxyDatabase:
         where = ["status = 'valid'"]
         params: list[Any] = []
         if str(cfg.get("mode") or "").lower() == "pinned" and cfg.get("pinned_proxy_id"):
+            pin_id = int(cfg["pinned_proxy_id"])
             with self._lock:
-                rows = self._conn.execute(
-                    "SELECT * FROM proxies WHERE id = ?", (int(cfg["pinned_proxy_id"]),)
+                primary_row = self._conn.execute(
+                    "SELECT * FROM proxies WHERE id = ?", (pin_id,)
+                ).fetchone()
+                if not primary_row:
+                    return []
+                primary = dict(primary_row)
+                if not cfg.get("pinned_fallback"):
+                    return [primary]
+                src_id = str(primary.get("source_id") or "")
+                cc = str(primary.get("country_code") or "").strip().upper()
+                orig = str(primary.get("origin") or "public")
+                backup_rows = self._conn.execute(
+                    """
+                    SELECT * FROM proxies
+                    WHERE id != ? AND status = 'valid'
+                    ORDER BY
+                        CASE
+                            WHEN source_id = ? AND UPPER(COALESCE(country_code, '')) = ? AND ? != '' THEN 0
+                            WHEN source_id = ? THEN 1
+                            WHEN COALESCE(origin, 'public') = ? AND UPPER(COALESCE(country_code, '')) = ? AND ? != '' THEN 2
+                            ELSE 3
+                        END ASC,
+                        COALESCE(latency_ms, 999999) ASC,
+                        id DESC
+                    LIMIT 30
+                    """,
+                    (pin_id, src_id, cc, cc, src_id, orig, cc, cc),
                 ).fetchall()
-            return [dict(r) for r in rows]
+            return [primary, *[dict(r) for r in backup_rows]]
 
         origin = str(cfg.get("origin_filter") or "all").lower()
         if origin in ("public", "subscription"):

@@ -358,5 +358,14 @@ networks:
 1. **网关来源客户端审计**：记录最近访问每个出口端口的客户端源 IP 与请求结果，便于排查哪个业务容器调用异常。
 2. **目标站点连通性测速**：除默认 `ip-api.com` + `cloudflare` 双重校验外，增加按业务域名（如指定 API 端点）的一键拨测分组。
 3. **订阅节点历史统计**：记录各节点长期在线率与延迟趋势，辅助自动优选。
-4. **可选访问鉴权**：若需暴露到非可信网络，为管理端 API 与代理网关增加可选 Token / Basic Auth 开关。
-5. **公开源扩展**：在 `sources.toml` 中按需启用备用源或接入合规的自定义 JSON / CSV / TXT 试用代理接口。
+4. **公开源扩展**：在 `sources.toml` 中按需启用备用源或接入合规的自定义 JSON / CSV / TXT 试用代理接口。
+
+---
+
+## 10. v0.2.0 新增能力摘要
+- **左侧导航工作台与 Data Table**：统一全宽页面布局（「代理池 / 出口网关 / 订阅管理 / 来源管理 / 实时日志 / 拉取前置代理 / 通知与安全」），零构建复刻 shadcn/ui Data Table（`table-layout: auto` 自然列宽 + 按需拖拽 + 纵向列线 + 8 列漏斗多值/延迟上限筛选 + 服务端分页 + 列显隐 + 行操作下拉）。
+- **Pinned 主备故障转移（`gateways.pinned_fallback`）**：主节点故障进入冷却时自动按「同来源同地区 → 同来源 → 同类型同地区 → 全局最快」顺序备援，冷却恢复后自动切回并记录 IP 变更日志。
+- **拉取前置代理自动回退（`fetch_proxy.auto_fallback`）**：拉取公开源/在线订阅失败时自动尝试同订阅备用节点、其他订阅可用节点及直连回退。
+- **失效/过期清理明细**：`POST /api/proxies/clear-failed` 支持 `include_expired`（默认 `true`），`dry_run` 返回 `failed_count` 与 `expired_count` 明细，默认仅作用于公开池。
+- **多渠道异常告警（`proxy_pool/notifier.py`）**：支持飞书、钉钉、企微、Discord、通用 Webhook 及 Telegram Bot，带连续失败阈值与同类告警冷却防刷屏。
+- **可选面板与出口鉴权**：支持 PBKDF2-SHA256 哈希面板密码（30 天 `HttpOnly` HMAC 会话 Cookie）与 HTTP Basic / SOCKS5 出口账密鉴权（支持 `用户名-sess-会话名` 会话粘性兼容），默认关闭保持局域网零门槛。

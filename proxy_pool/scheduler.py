@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import hashlib
+import hmac
 import io
 import json
+import secrets
 import threading
 import time
 from datetime import datetime, timedelta
@@ -15,6 +18,7 @@ from .db import ProxyDatabase, LOCAL_TZ
 from .gateways import GatewayManager
 from .mihomo_bridge import MihomoBridge
 from .models import ENCRYPTED_PROTOCOLS, AppSettings, ProbeResult, SourceConfig
+from .notifier import AlertDispatcher, mask_webhook_url, send_notification
 from .prober import enrich_ips_via_ip_api, fetch_local_public_ip, probe_batch
 from .sources import fetch_source
 from .subscriptions import fetch_subscription_source, fetch_subscription_url, parse_subscription_content
@@ -112,7 +116,13 @@ class PoolManager:
         self.export_dir.mkdir(parents=True, exist_ok=True)
         self.db = ProxyDatabase(db_path)
         self.bridge = MihomoBridge(self.base_dir / "data" / "mihomo", self.settings.mihomo_path, self.base_dir)
-        self.gateways = GatewayManager(self.db, self.log)
+        self.alerts = AlertDispatcher(self.log)
+        self.gateways = GatewayManager(
+            self.db,
+            self.log,
+            auth_provider=self.get_proxy_auth_runtime,
+            on_alert=self._on_gateway_alert,
+        )
 
         self._state_lock = threading.RLock()
         self._lanes: dict[str, dict[str, Any]] = {
@@ -192,6 +202,217 @@ class PoolManager:
             self.log("INFO", f"Mihomo 边车已同步 {st['node_count']} 个加密订阅节点")
         return st
 
+    # ---------- Notification & Auth Settings ----------
+    def get_notify_config(self, redact: bool = False) -> dict[str, Any]:
+        default = {
+            "enabled": False,
+            "webhook_url": "",
+            "tg_bot_token": "",
+            "tg_chat_id": "",
+            "fail_threshold": 3,
+            "cooldown_minutes": 15,
+        }
+        saved = self.db.get_setting("notify", {})
+        out = dict(default)
+        if isinstance(saved, dict):
+            out.update(saved)
+        out["enabled"] = bool(out.get("enabled", False))
+        out["fail_threshold"] = max(1, min(50, int(out.get("fail_threshold") or 3)))
+        out["cooldown_minutes"] = max(1, min(1440, int(out.get("cooldown_minutes") or 15)))
+        out["webhook_url"] = str(out.get("webhook_url") or "").strip()
+        out["tg_bot_token"] = str(out.get("tg_bot_token") or "").strip()
+        out["tg_chat_id"] = str(out.get("tg_chat_id") or "").strip()
+        if redact:
+            return {
+                "enabled": out["enabled"],
+                "has_webhook_url": bool(out["webhook_url"]),
+                "webhook_url_masked": mask_webhook_url(out["webhook_url"]),
+                "has_tg_token": bool(out["tg_bot_token"]),
+                "tg_bot_token": "",
+                "tg_chat_id": out["tg_chat_id"],
+                "fail_threshold": out["fail_threshold"],
+                "cooldown_minutes": out["cooldown_minutes"],
+            }
+        return out
+
+    def save_notify_config(self, raw: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+        cfg = self.get_notify_config(redact=False)
+        if "enabled" in raw:
+            cfg["enabled"] = bool(raw.get("enabled"))
+        if raw.get("clear_webhook_url"):
+            cfg["webhook_url"] = ""
+        elif str(raw.get("webhook_url") or "").strip():
+            cfg["webhook_url"] = str(raw["webhook_url"]).strip()
+        if raw.get("clear_tg_token"):
+            cfg["tg_bot_token"] = ""
+        elif str(raw.get("tg_bot_token") or "").strip():
+            cfg["tg_bot_token"] = str(raw["tg_bot_token"]).strip()
+        if "tg_chat_id" in raw:
+            cfg["tg_chat_id"] = str(raw.get("tg_chat_id") or "").strip()
+        if "fail_threshold" in raw:
+            cfg["fail_threshold"] = max(1, min(50, int(raw.get("fail_threshold") or 3)))
+        if "cooldown_minutes" in raw:
+            cfg["cooldown_minutes"] = max(1, min(1440, int(raw.get("cooldown_minutes") or 15)))
+        self.db.set_setting("notify", cfg)
+        self.log("INFO", f"已保存异常告警设置（{'启用' if cfg['enabled'] else '关闭'}，阈值 {cfg['fail_threshold']} 次，冷却 {cfg['cooldown_minutes']} 分钟）")
+        return True, "告警设置已保存", self.get_notify_config(redact=True)
+
+    def test_notify(self, override: Optional[dict[str, Any]] = None) -> tuple[bool, str]:
+        cfg = self.get_notify_config(redact=False)
+        if isinstance(override, dict):
+            if str(override.get("webhook_url") or "").strip():
+                cfg["webhook_url"] = str(override["webhook_url"]).strip()
+            if str(override.get("tg_bot_token") or "").strip():
+                cfg["tg_bot_token"] = str(override["tg_bot_token"]).strip()
+            if str(override.get("tg_chat_id") or "").strip():
+                cfg["tg_chat_id"] = str(override["tg_chat_id"]).strip()
+        proxy_url, _label = self.resolve_fetch_proxy_url(purpose="sources")
+        ok, msg = send_notification(
+            cfg,
+            "Proxy Pool Hub 测试通知",
+            f"告警通道连通正常（{datetime.now(LOCAL_TZ).strftime('%Y-%m-%d %H:%M:%S')}）",
+            proxy_url=proxy_url,
+        )
+        self.log("INFO" if ok else "WARN", f"测试通知{'成功' if ok else '失败'}：{msg}")
+        return ok, msg
+
+    def dispatch_alert(self, key: str, title: str, body: str) -> None:
+        cfg = self.get_notify_config(redact=False)
+        if not cfg.get("enabled"):
+            return
+        proxy_url, _label = self.resolve_fetch_proxy_url(purpose="sources")
+        self.alerts.dispatch(cfg, key, title, body, proxy_url=proxy_url, force=False)
+
+    def _on_gateway_alert(self, key: str, title: str, body: str, streak: int) -> None:
+        cfg = self.get_notify_config(redact=False)
+        if not cfg.get("enabled"):
+            return
+        if streak >= int(cfg.get("fail_threshold") or 3):
+            proxy_url, _label = self.resolve_fetch_proxy_url(purpose="sources")
+            self.alerts.dispatch(cfg, key, title, body, proxy_url=proxy_url, force=False)
+
+    def _hash_password(self, password: str, salt: Optional[str] = None) -> str:
+        s = salt or secrets.token_hex(16)
+        dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), s.encode("ascii"), 120_000).hex()
+        return f"pbkdf2${s}${dk}"
+
+    def _check_password_hash(self, password: str, stored: str) -> bool:
+        if not stored or not stored.startswith("pbkdf2$"):
+            return False
+        parts = stored.split("$", 2)
+        if len(parts) != 3:
+            return False
+        _alg, salt, expected = parts
+        calc = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("ascii"), 120_000).hex()
+        return hmac.compare_digest(calc, expected)
+
+    def _get_auth_raw(self) -> dict[str, Any]:
+        saved = self.db.get_setting("auth", {})
+        if not isinstance(saved, dict):
+            saved = {}
+        return {
+            "panel_password_hash": str(saved.get("panel_password_hash") or ""),
+            "session_secret": str(saved.get("session_secret") or ""),
+            "proxy_username": str(saved.get("proxy_username") or "").strip(),
+            "proxy_password": str(saved.get("proxy_password") or ""),
+        }
+
+    def is_panel_auth_enabled(self) -> bool:
+        return bool(self._get_auth_raw().get("panel_password_hash"))
+
+    def get_proxy_auth_runtime(self) -> dict[str, Any]:
+        raw = self._get_auth_raw()
+        enabled = bool(raw["proxy_username"] and raw["proxy_password"])
+        return {
+            "enabled": enabled,
+            "username": raw["proxy_username"],
+            "password": raw["proxy_password"],
+        }
+
+    def get_auth_view(self) -> dict[str, Any]:
+        raw = self._get_auth_raw()
+        return {
+            "panel_auth_enabled": bool(raw["panel_password_hash"]),
+            "proxy_auth_enabled": bool(raw["proxy_username"] and raw["proxy_password"]),
+            "proxy_username": raw["proxy_username"],
+        }
+
+    def save_auth_config(self, raw_in: dict[str, Any]) -> tuple[bool, str, dict[str, Any], Optional[str]]:
+        cfg = self._get_auth_raw()
+        new_token: Optional[str] = None
+        if raw_in.get("clear_panel_password"):
+            cfg["panel_password_hash"] = ""
+            cfg["session_secret"] = ""
+        elif str(raw_in.get("panel_password") or ""):
+            pwd = str(raw_in["panel_password"])
+            if len(pwd) < 4:
+                return False, "面板密码至少需要 4 个字符", self.get_auth_view(), None
+            cfg["panel_password_hash"] = self._hash_password(pwd)
+            cfg["session_secret"] = secrets.token_hex(32)
+
+        if raw_in.get("clear_proxy_auth"):
+            cfg["proxy_username"] = ""
+            cfg["proxy_password"] = ""
+        elif "proxy_username" in raw_in or "proxy_password" in raw_in:
+            uname = str(raw_in.get("proxy_username") if "proxy_username" in raw_in else cfg["proxy_username"]).strip()
+            upwd = str(raw_in.get("proxy_password") or "")
+            if uname:
+                if upwd:
+                    cfg["proxy_username"] = uname
+                    cfg["proxy_password"] = upwd
+                elif cfg["proxy_password"]:
+                    cfg["proxy_username"] = uname
+                else:
+                    return False, "启用出口代理鉴权时请同时填写密码", self.get_auth_view(), None
+            else:
+                cfg["proxy_username"] = ""
+                cfg["proxy_password"] = ""
+
+        self.db.set_setting("auth", cfg)
+        if cfg["panel_password_hash"]:
+            new_token = self.create_session_token()
+        self.log(
+            "INFO",
+            f"已更新安全鉴权设置（面板密码：{'启用' if cfg['panel_password_hash'] else '关闭'}，出口鉴权：{'启用' if (cfg['proxy_username'] and cfg['proxy_password']) else '关闭'}）",
+        )
+        return True, "安全与鉴权设置已保存", self.get_auth_view(), new_token
+
+    def verify_panel_password(self, password: str) -> bool:
+        raw = self._get_auth_raw()
+        if not raw["panel_password_hash"]:
+            return True
+        return self._check_password_hash(str(password or ""), raw["panel_password_hash"])
+
+    def create_session_token(self) -> str:
+        raw = self._get_auth_raw()
+        if not raw["panel_password_hash"]:
+            return ""
+        secret = raw["session_secret"] or secrets.token_hex(32)
+        if not raw["session_secret"]:
+            raw["session_secret"] = secret
+            self.db.set_setting("auth", raw)
+        exp = int(time.time()) + 30 * 86400
+        sig_key = f"{secret}:{raw['panel_password_hash']}".encode("utf-8")
+        sig = hmac.new(sig_key, str(exp).encode("ascii"), hashlib.sha256).hexdigest()
+        return f"{exp}.{sig}"
+
+    def verify_session_token(self, token: str) -> bool:
+        raw = self._get_auth_raw()
+        if not raw["panel_password_hash"]:
+            return True
+        if not token or "." not in token or not raw["session_secret"]:
+            return False
+        try:
+            exp_s, sig = token.split(".", 1)
+            exp = int(exp_s)
+            if exp < int(time.time()):
+                return False
+            sig_key = f"{raw['session_secret']}:{raw['panel_password_hash']}".encode("utf-8")
+            expected = hmac.new(sig_key, exp_s.encode("ascii"), hashlib.sha256).hexdigest()
+            return hmac.compare_digest(sig, expected)
+        except Exception:
+            return False
+
     # ---------- Scoped Fetch Proxy (ONLY for fetching public sources & subscriptions) ----------
     def get_fetch_proxy_config(self) -> dict[str, Any]:
         default = {
@@ -201,6 +422,7 @@ class PoolManager:
             "custom_url": "",
             "apply_to_sources": True,
             "apply_to_subscriptions": True,
+            "auto_fallback": True,
         }
         saved = self.db.get_setting("fetch_proxy", {})
         if not isinstance(saved, dict):
@@ -213,6 +435,7 @@ class PoolManager:
         out["proxy_id"] = int(out["proxy_id"]) if out.get("proxy_id") else None
         out["apply_to_sources"] = bool(out.get("apply_to_sources", True))
         out["apply_to_subscriptions"] = bool(out.get("apply_to_subscriptions", True))
+        out["auto_fallback"] = bool(out.get("auto_fallback", True))
         return out
 
     def save_fetch_proxy_config(self, raw: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
@@ -227,6 +450,7 @@ class PoolManager:
         cfg["custom_url"] = str(raw.get("custom_url", cfg.get("custom_url") or "")).strip()
         cfg["apply_to_sources"] = bool(raw.get("apply_to_sources", cfg["apply_to_sources"]))
         cfg["apply_to_subscriptions"] = bool(raw.get("apply_to_subscriptions", cfg["apply_to_subscriptions"]))
+        cfg["auto_fallback"] = bool(raw.get("auto_fallback", cfg.get("auto_fallback", True)))
         if mode == "custom" and not cfg["custom_url"]:
             return False, "自定义模式请填写代理地址（如 http://127.0.0.1:7890）", cfg
         self.db.set_setting("fetch_proxy", cfg)
@@ -293,6 +517,51 @@ class PoolManager:
                     return u, f"{sub_name} ({nm})"
             return None, f"{sub_name}（暂无可用桥接节点）"
         return None, "直连"
+
+    def resolve_fetch_proxy_candidates(
+        self,
+        purpose: str = "sources",
+        target_sub_name: str = "",
+        override_cfg: Optional[dict[str, Any]] = None,
+    ) -> list[tuple[Optional[str], str]]:
+        cfg = override_cfg if override_cfg is not None else self.get_fetch_proxy_config()
+        primary_url, primary_label = self.resolve_fetch_proxy_url(
+            purpose=purpose, target_sub_name=target_sub_name, override_cfg=cfg
+        )
+        out: list[tuple[Optional[str], str]] = [(primary_url, primary_label)]
+        if not cfg.get("auto_fallback", True) or primary_url is None:
+            return out
+        seen_urls: set[Optional[str]] = {primary_url}
+        target_sid = f"sub:{target_sub_name}" if target_sub_name else ""
+        pref_sub = str(cfg.get("subscription_name") or "").strip()
+        pref_sid = f"sub:{pref_sub}" if pref_sub else ""
+        # 1. Up to 2 valid backup nodes from the same preferred subscription
+        if pref_sid and pref_sid != target_sid:
+            same_rows, _ = self.db.query_proxies(source=pref_sid, status="valid", limit=15, sort="latency_asc")
+            added = 0
+            for r in same_rows:
+                u = self._node_to_local_proxy_url(r)
+                if u and u not in seen_urls:
+                    seen_urls.add(u)
+                    nm = r.get("node_name") or f"{r['host']}:{r['port']}"
+                    out.append((u, f"备援 {pref_sub} ({nm})"))
+                    added += 1
+                    if added >= 2:
+                        break
+        # 2. One valid node from any other subscription
+        other_rows, _ = self.db.query_proxies(origin="subscription", status="valid", limit=15, sort="latency_asc")
+        for r in other_rows:
+            if target_sid and r.get("source_id") == target_sid:
+                continue
+            u = self._node_to_local_proxy_url(r)
+            if u and u not in seen_urls:
+                seen_urls.add(u)
+                nm = r.get("node_name") or f"{r['host']}:{r['port']}"
+                out.append((u, f"备援 {r.get('source_id','sub')} ({nm})"))
+                break
+        # 3. Direct fallback as last resort
+        out.append((None, "直连回退"))
+        return out
 
     def get_fetch_proxy_view(self) -> dict[str, Any]:
         cfg = self.get_fetch_proxy_config()
@@ -489,15 +758,20 @@ class PoolManager:
         _, existing_total = self.db.query_proxies(source=source_id, limit=1)
         try:
             if not content and clean_url:
-                fp_url, fp_label = self.resolve_fetch_proxy_url(purpose="subscriptions", target_sub_name=clean_name)
-                try:
-                    content = fetch_subscription_url(clean_url, timeout=20.0, proxy_url=fp_url)
-                except Exception:
-                    if fp_url:
-                        self.log("WARN", f"订阅 [{clean_name}] 经前置代理 [{fp_label}] 拉取失败，尝试直连回退")
-                        content = fetch_subscription_url(clean_url, timeout=20.0, proxy_url=None)
-                    else:
-                        raise
+                candidates = self.resolve_fetch_proxy_candidates(purpose="subscriptions", target_sub_name=clean_name)
+                last_exc: Optional[Exception] = None
+                for idx_c, (fp_url, fp_label) in enumerate(candidates):
+                    try:
+                        content = fetch_subscription_url(clean_url, timeout=20.0, proxy_url=fp_url)
+                        if idx_c > 0:
+                            self.log("INFO", f"订阅 [{clean_name}] 已通过 [{fp_label}] 拉取成功")
+                        break
+                    except Exception as exc_c:
+                        last_exc = exc_c
+                        if idx_c + 1 < len(candidates):
+                            self.log("WARN", f"订阅 [{clean_name}] 经 [{fp_label}] 拉取失败，尝试下一备援通道")
+                if not content and last_exc is not None:
+                    raise last_exc
             cands, fetched, rej = parse_subscription_content(content, source_id)
             if not cands:
                 reason = f"未解析出有效节点 (fetched={fetched}, rej={rej})"
@@ -550,6 +824,11 @@ class PoolManager:
                     pass
             if existing_total > 0:
                 self.log("WARN", f"订阅 [{clean_name}] 拉取失败，已保留原有 {existing_total} 个节点不覆盖：{exc}")
+                self.dispatch_alert(
+                    f"sub_fail:{clean_name}",
+                    f"订阅更新失败：{clean_name}",
+                    f"已保留原有 {existing_total} 个节点不覆盖。\n错误：{str(exc)[:160]}",
+                )
                 return False, f"拉取失败，已保留旧节点（{existing_total} 条）：{exc}", {"preserved_count": existing_total}
             self.log("ERROR", f"导入订阅 [{clean_name}] 失败: {exc}")
             return False, f"导入失败: {exc}", {"preserved_count": 0}
@@ -640,19 +919,26 @@ class PoolManager:
         self.log("INFO" if ok_cnt > 0 else "WARN", msg)
         return ok_cnt > 0, msg, {"ok_subs": ok_cnt, "total_subs": len(subs), "count": total_nodes, "preserved_subs": preserved_cnt}
 
-    def clear_failed_proxies(self, origin: str = "public", source: str = "") -> tuple[int, str]:
+    def clear_failed_proxies(
+        self, origin: str = "public", source: str = "", include_expired: bool = True
+    ) -> tuple[int, str]:
         orig = origin if origin in ("public", "subscription", "all") else "public"
         src = source.strip()
         if src.startswith("sub:"):
             orig = "subscription"
-        deleted = self.db.delete_failed_proxies(origin=orig, source=src)
+        bd = self.db.count_stale_breakdown(origin=orig, source=src, include_expired=include_expired)
+        deleted = self.db.delete_failed_proxies(origin=orig, source=src, include_expired=include_expired)
         if deleted > 0 and orig in ("subscription", "all"):
             self.sync_mihomo_bridge()
         scope_label = (
             f"来源 {src}" if src
             else ("公开池" if orig == "public" else ("订阅节点" if orig == "subscription" else "全部"))
         )
-        msg = f"已清理失效节点 {deleted} 条（范围：{scope_label}）" if deleted > 0 else f"当前范围（{scope_label}）没有可清理的失效节点"
+        if deleted > 0:
+            detail = f"已失效 {bd['failed']} + 已过期 {bd['expired']}" if include_expired else f"已失效 {bd['failed']}"
+            msg = f"已清理 {deleted} 条节点（{detail}，范围：{scope_label}）"
+        else:
+            msg = f"当前范围（{scope_label}）没有可清理的失效/过期节点"
         self.log("INFO", msg)
         return deleted, msg
 
@@ -1051,16 +1337,28 @@ class PoolManager:
                 with self._state_lock:
                     ln["phase"] = f"采集中 ({idx}/{len(collectible)}) · {src.id}"
                 try:
-                    fp_url, fp_label = self.resolve_fetch_proxy_url(purpose="sources")
-                    if src.type in ("clash", "subscription", "file_yaml"):
-                        has_sub_src = True
-                        cands, fetched, rej_detail = await loop.run_in_executor(
-                            None, fetch_subscription_source, src, 20.0, fp_url
-                        )
-                    else:
-                        cands, fetched, rej_detail = await loop.run_in_executor(
-                            None, fetch_source, src, 15.0, fp_url
-                        )
+                    fp_candidates = self.resolve_fetch_proxy_candidates(purpose="sources")
+                    cands, fetched, rej_detail = [], 0, {}
+                    last_exc_s: Optional[Exception] = None
+                    for idx_c, (fp_url, fp_label) in enumerate(fp_candidates):
+                        try:
+                            if src.type in ("clash", "subscription", "file_yaml"):
+                                has_sub_src = True
+                                cands, fetched, rej_detail = await loop.run_in_executor(
+                                    None, fetch_subscription_source, src, 20.0, fp_url
+                                )
+                            else:
+                                cands, fetched, rej_detail = await loop.run_in_executor(
+                                    None, fetch_source, src, 15.0, fp_url
+                                )
+                            last_exc_s = None
+                            if idx_c > 0:
+                                self.log("INFO", f"source {src.id} 已通过 [{fp_label}] 采集成功")
+                            break
+                        except Exception as exc_c:
+                            last_exc_s = exc_c
+                    if last_exc_s is not None:
+                        raise last_exc_s
                     rejected = sum(rej_detail.values())
                     ins, upd, cids = self.db.upsert_candidates(cands)
                     total_ins += ins

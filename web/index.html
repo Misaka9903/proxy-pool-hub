@@ -3,112 +3,205 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>住宅代理池 · Residential Proxy Pool</title>
+  <title>Proxy Pool Hub · 代理池中枢</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <div class="app-shell">
-    <!-- Header -->
-    <header class="topbar">
-      <div class="topbar-left">
-        <div class="brand">
-          <div class="brand-badge">RP</div>
-          <div class="brand-text">
-            <h1>住宅代理池</h1>
-            <p>Residential Proxy Pool · 公开池 / 订阅解析 / 多端口出口</p>
+    <!-- Left Navigation Sidebar -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-badge">PH</div>
+        <div class="brand-text">
+          <div class="brand-name">Proxy Pool Hub</div>
+          <div class="brand-sub">proxy gateway console</div>
+        </div>
+      </div>
+
+      <button class="sidebar-search" id="btn-quick-search" type="button" title="跳转到代理池并搜索 (Ctrl+K)">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" width="14" height="14" aria-hidden="true">
+          <circle cx="9" cy="9" r="5.5" />
+          <path d="M13.5 13.5L17 17" stroke-linecap="round" />
+        </svg>
+        <span class="sidebar-label">快捷搜索</span>
+        <kbd>Ctrl K</kbd>
+      </button>
+
+      <nav class="sidebar-nav" role="tablist">
+        <div class="nav-group">
+          <div class="nav-group-label">核心运行</div>
+          <button class="nav-item nav-tab is-active" data-tab="pool" type="button">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" width="16" height="16" aria-hidden="true">
+              <rect x="3" y="3" width="6" height="6" rx="1.4" />
+              <rect x="11" y="3" width="6" height="6" rx="1.4" />
+              <rect x="3" y="11" width="6" height="6" rx="1.4" />
+              <rect x="11" y="11" width="6" height="6" rx="1.4" />
+            </svg>
+            <span class="sidebar-label">代理池</span>
+            <span class="nav-badge" id="nav-badge-pool">0</span>
+          </button>
+          <button class="nav-item nav-tab" data-tab="gateways" type="button">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" width="16" height="16" aria-hidden="true">
+              <circle cx="10" cy="10" r="7" />
+              <path d="M3 10h14M10 3c2.2 2.4 2.2 11.6 0 14M10 3c-2.2 2.4-2.2 11.6 0 14" />
+            </svg>
+            <span class="sidebar-label">出口网关</span>
+            <span class="nav-badge" id="tab-badge-gw">0/0</span>
+          </button>
+          <button class="nav-item nav-tab" data-tab="subscriptions" type="button">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" width="16" height="16" aria-hidden="true">
+              <path d="M4 6h12M4 10h12M4 14h8" stroke-linecap="round" />
+              <circle cx="15.5" cy="14" r="1.8" />
+            </svg>
+            <span class="sidebar-label">订阅管理</span>
+            <span class="nav-badge" id="tab-badge-sub">0</span>
+          </button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-label">来源与采集</div>
+          <button class="nav-item nav-tab" data-tab="sources" type="button">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" width="16" height="16" aria-hidden="true">
+              <path d="M10 3L3 6.8 10 10.6l7-3.8L10 3z" stroke-linejoin="round" />
+              <path d="M3 10.5l7 3.8 7-3.8M3 14.2L10 18l7-3.8" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span class="sidebar-label">来源管理</span>
+            <span class="nav-badge" id="nav-badge-sources">0</span>
+          </button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-label">系统</div>
+          <button class="nav-item nav-tab" data-tab="logs" type="button">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" width="16" height="16" aria-hidden="true">
+              <rect x="3" y="4" width="14" height="12" rx="2" />
+              <path d="M6.5 8.5L9 10.5 6.5 12.5M10.5 12.5H13.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span class="sidebar-label">实时日志</span>
+          </button>
+          <button class="nav-item nav-tab" data-tab="fetchproxy" id="btn-sidebar-fp" type="button">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" width="16" height="16" aria-hidden="true">
+              <path d="M4 7h12M12 4l4 3-4 3M16 13H4M8 10l-4 3 4 3" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span class="sidebar-label">拉取前置代理</span>
+          </button>
+          <button class="nav-item nav-tab" data-tab="settings" id="btn-sidebar-settings" type="button">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" width="16" height="16" aria-hidden="true">
+              <path d="M10 2.5l6 2.4v4.6c0 3.7-2.6 6.8-6 8-3.4-1.2-6-4.3-6-8V4.9l6-2.4z" stroke-linejoin="round" />
+              <path d="M7.5 10l1.7 1.7 3.4-3.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span class="sidebar-label">通知与安全</span>
+          </button>
+          <button class="nav-item" id="btn-edit-toml" type="button">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" width="16" height="16" aria-hidden="true">
+              <circle cx="10" cy="10" r="2.6" />
+              <path d="M10 3v1.8M10 15.2V17M3 10h1.8M15.2 10H17M5.1 5.1l1.3 1.3M13.6 13.6l1.3 1.3M14.9 5.1l-1.3 1.3M6.4 13.6l-1.3 1.3" stroke-linecap="round" />
+            </svg>
+            <span class="sidebar-label">配置 sources.toml</span>
+          </button>
+        </div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <a class="sidebar-foot-link" href="https://github.com/niyouqianma/proxy-pool-hub" target="_blank" rel="noreferrer">
+          <svg viewBox="0 0 20 20" fill="currentColor" width="14" height="14" aria-hidden="true">
+            <path fill-rule="evenodd" d="M10 2a8 8 0 0 0-2.53 15.59c.4.07.55-.17.55-.38v-1.35c-2.23.48-2.7-1.07-2.7-1.07-.36-.92-.89-1.17-.89-1.17-.73-.5.06-.49.06-.49.8.06 1.23.82 1.23.82.72 1.23 1.88.87 2.34.67.07-.52.28-.87.5-1.07-1.78-.2-3.65-.89-3.65-3.96 0-.88.31-1.6.82-2.16-.08-.2-.36-1.02.08-2.12 0 0 .67-.22 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.16 0 3.08-1.87 3.75-3.66 3.95.29.25.54.73.54 1.48v2.2c0 .21.15.46.55.38A8 8 0 0 0 10 2Z" clip-rule="evenodd" />
+          </svg>
+          <span class="sidebar-label">Proxy Pool Hub 仓库</span>
+        </a>
+        <button class="sidebar-foot-link" id="btn-sidebar-logs" type="button">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" width="14" height="14" aria-hidden="true">
+            <rect x="3" y="4" width="14" height="12" rx="2" />
+            <path d="M6.5 8.5L9 10.5 6.5 12.5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span class="sidebar-label">运行日志窗口</span>
+        </button>
+        <button class="sidebar-foot-link" id="btn-open-data" type="button">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" width="14" height="14" aria-hidden="true">
+            <path d="M3 6a1.5 1.5 0 0 1 1.5-1.5h4l1.5 2H15.5A1.5 1.5 0 0 1 17 8v6.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 14.5V6z" stroke-linejoin="round" />
+          </svg>
+          <span class="sidebar-label">打开数据目录</span>
+        </button>
+        <button class="sidebar-foot-link" id="btn-logout" type="button" hidden>
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" width="14" height="14" aria-hidden="true">
+            <path d="M12.5 5.5v-1a1.5 1.5 0 0 0-1.5-1.5H5a1.5 1.5 0 0 0-1.5 1.5v11A1.5 1.5 0 0 0 5 17h6a1.5 1.5 0 0 0 1.5-1.5v-1M8.5 10h8.5M14.5 7.5L17 10l-2.5 2.5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span class="sidebar-label">退出登录</span>
+        </button>
+        <div class="sidebar-status">
+          <span class="sched-dot" id="sidebar-status-dot"></span>
+          <span class="sidebar-label" id="sidebar-status-text">网关初始化中…</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Right Column -->
+    <div class="main-column">
+      <!-- Page Header -->
+      <header class="page-header">
+        <div class="page-header-left">
+          <button class="icon-btn" id="btn-toggle-sidebar" type="button" title="展开/收起侧边栏" aria-label="展开/收起侧边栏">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" width="16" height="16">
+              <rect x="2.5" y="3.5" width="15" height="13" rx="2" />
+              <path d="M7.5 3.5v13" />
+            </svg>
+          </button>
+          <div class="page-heading">
+            <h1 id="page-title">代理池</h1>
+            <p id="page-subtitle">公开代理采集、双重校验、订阅节点汇总与多端口出口绑定。</p>
           </div>
         </div>
-        <nav class="nav-tabs" role="tablist">
-          <button class="nav-tab is-active" data-tab="pool" type="button">代理池</button>
-          <button class="nav-tab" data-tab="gateways" type="button">出口网关 <span class="tab-badge" id="tab-badge-gw">0</span></button>
-          <button class="nav-tab" data-tab="subscriptions" type="button">订阅管理 <span class="tab-badge" id="tab-badge-sub">0</span></button>
-        </nav>
-      </div>
-      <div class="topbar-actions">
-        <button class="btn-fp" id="btn-fetch-proxy" type="button" title="点击配置拉取来源/订阅专用的前置代理（不影响系统全局或出口网关）">前置: 直连</button>
-        <span class="status-pill" id="top-status-pill">
-          <span class="dot"></span>
-          <span id="top-status-text">空闲</span>
-        </span>
-        <button class="btn-text" id="btn-refresh" type="button">刷新</button>
-        <button class="btn-text" id="btn-theme" type="button">深色模式</button>
-      </div>
-    </header>
+        <div class="page-header-right">
+          <button class="btn-fp" id="btn-fetch-proxy" type="button" title="点击配置拉取来源/订阅专用的前置代理（不影响系统全局或出口网关）">前置: 直连</button>
+          <span class="status-pill" id="top-status-pill">
+            <span class="dot"></span>
+            <span id="top-status-text">空闲</span>
+          </span>
+          <button class="btn btn-sm" id="btn-refresh" type="button">刷新</button>
+          <button class="btn btn-sm" id="btn-theme" type="button">深色</button>
+        </div>
+      </header>
 
-    <!-- Main 3-column Workspace -->
-    <div class="workspace">
-      <!-- Left: Source Management -->
-      <aside class="panel panel-left">
-        <div class="panel-header">
-          <h2>来源管理</h2>
-          <span class="muted-small" id="sources-summary">0 个来源 · 0 个可采集</span>
-        </div>
-        <p class="panel-desc">
-          仅采集已启用且通过校验的来源；与后台调度共用 <code>sources.toml</code>。
-        </p>
-        <div class="notice-banner" id="sources-notice">
-          正在加载来源配置…
-        </div>
-        <div class="sources-list" id="sources-list"></div>
-        <div class="panel-footer-links">
-          <button class="link-btn" id="btn-edit-toml" type="button">编辑 sources.toml</button>
-          <button class="link-btn" id="btn-open-data" type="button">打开数据目录</button>
-        </div>
-      </aside>
-
-      <!-- Center: Multi-tab View -->
-      <main class="panel-center">
-        <!-- TAB 1: Pool Overview -->
+      <!-- Scrollable Workspace Content -->
+      <main class="main-scroll">
+        <!-- VIEW 1: Pool Overview -->
         <div class="tab-view" id="view-pool">
           <section class="kpi-grid">
             <div class="kpi-card">
-              <div class="kpi-value" id="kpi-valid">0</div>
               <div class="kpi-label">可用代理</div>
+              <div class="kpi-value kpi-ok" id="kpi-valid">0</div>
             </div>
             <div class="kpi-card">
-              <div class="kpi-value kpi-blue" id="kpi-residential">0</div>
               <div class="kpi-label">住宅/ISP出口</div>
+              <div class="kpi-value kpi-indigo" id="kpi-residential">0</div>
             </div>
             <div class="kpi-card">
-              <div class="kpi-value" id="kpi-pending">0</div>
               <div class="kpi-label">待验证</div>
+              <div class="kpi-value" id="kpi-pending">0</div>
             </div>
             <div class="kpi-card">
-              <div class="kpi-value" id="kpi-expired">0</div>
               <div class="kpi-label">已过期</div>
+              <div class="kpi-value kpi-warn" id="kpi-expired">0</div>
             </div>
             <div class="kpi-card">
-              <div class="kpi-value" id="kpi-failed">0</div>
               <div class="kpi-label">已失效</div>
+              <div class="kpi-value kpi-danger" id="kpi-failed">0</div>
             </div>
             <div class="kpi-card">
-              <div class="kpi-value" id="kpi-latency">—</div>
               <div class="kpi-label">平均延迟</div>
+              <div class="kpi-value" id="kpi-latency">—</div>
             </div>
           </section>
 
-          <section class="toolbar-card">
-            <div class="action-row">
-              <div class="action-left">
-                <button class="btn btn-primary" id="btn-run-pipeline" type="button">运行自动流水线</button>
-                <button class="btn" id="btn-verify-selected" type="button">验证选中</button>
-                <button class="btn" id="btn-copy-selected" type="button" title="将勾选的多条节点按行复制到剪贴板">复制选中</button>
-                <button class="btn" id="btn-verify-all" type="button">验证全部</button>
-                <button class="btn btn-danger-outline" id="btn-clear-failed" type="button" title="清理已失效节点（默认仅清理公开池，保护订阅节点）">清理失效</button>
-                <button class="btn" id="btn-open-export" type="button">导出</button>
+          <section class="console-card pool-card">
+            <div class="console-card-head">
+              <div class="card-head-left">
+                <h2>代理列表</h2>
+                <span class="inline-summary-pill" id="pool-inline-badge">● 加载中…</span>
               </div>
-              <button class="btn btn-danger-outline" id="btn-cancel" type="button" disabled>取消任务</button>
-            </div>
-
-            <div class="scheduler-row">
-              <div class="scheduler-info">
+              <div class="scheduler-inline">
                 <span class="sched-dot" id="sched-dot"></span>
-                <div>
-                  <div class="sched-title" id="sched-title">定时调度：已停止</div>
-                  <div class="sched-sub" id="sched-sub">启动后按固定周期自动采集、探测、清理过期项并自动导出；内置防重入锁避免轮次重叠。</div>
-                </div>
-              </div>
-              <div class="scheduler-controls">
+                <span class="sched-title" id="sched-title">定时调度：已停止</span>
                 <select class="select select-compact" id="sched-interval" title="调度周期">
                   <option value="5">每 5 分钟</option>
                   <option value="10">每 10 分钟</option>
@@ -116,41 +209,14 @@
                   <option value="30">每 30 分钟</option>
                   <option value="60">每 60 分钟</option>
                 </select>
-                <button class="btn" id="btn-sched-start" type="button">启动调度</button>
-                <button class="btn" id="btn-sched-stop" type="button" disabled>停止调度</button>
+                <button class="btn btn-sm" id="btn-sched-start" type="button">启动调度</button>
+                <button class="btn btn-sm" id="btn-sched-stop" type="button" disabled>停止调度</button>
               </div>
             </div>
+            <div class="sched-sub-line" id="sched-sub">启动后按固定周期自动采集、探测、清理过期项并自动导出；公开池与订阅测速已分离为双队列，可并行运行。</div>
 
-            <div class="progress-wrap" id="progress-wrap">
-              <div class="progress-meta">
-                <span id="progress-text">当前空闲 · 等待任务</span>
-                <span id="progress-pct"></span>
-              </div>
-              <div class="progress-bar">
-                <div class="progress-fill" id="progress-fill" style="width: 0%"></div>
-              </div>
-              <div class="lane-progress-sub" id="sub-lane-progress" hidden>
-                <div class="progress-meta">
-                  <span id="sub-progress-text">订阅队列空闲</span>
-                  <span style="display:inline-flex;align-items:center;gap:8px">
-                    <span id="sub-progress-pct"></span>
-                    <button class="btn-text" style="color:var(--danger);padding:0 4px;font-size:11px" id="btn-cancel-sub" type="button">取消订阅测速</button>
-                  </span>
-                </div>
-                <div class="progress-bar">
-                  <div class="progress-fill is-sub" id="sub-progress-fill" style="width: 0%"></div>
-                </div>
-              </div>
-            </div>
-
-            <!-- 一键分类按钮条（按全部/公开池/每条订阅动态生成 + 按协议 + 按地区一键切换） -->
-            <div class="chip-bar-wrap">
-              <div class="chip-row" id="chip-bar-sources"></div>
-              <div class="chip-row" id="chip-bar-protocols"></div>
-              <div class="chip-row" id="chip-bar-countries"></div>
-            </div>
-
-            <div class="filter-row">
+            <!-- Filter Bar -->
+            <div class="filter-bar">
               <input class="input search-input" id="filter-q" type="search" placeholder="搜索 IP、节点名、端口、来源、出口或备注…" />
               <select class="select" id="filter-origin" hidden>
                 <option value="">全部类型</option>
@@ -199,69 +265,159 @@
               <select class="select" id="filter-country" hidden>
                 <option value="">全部地区</option>
               </select>
-              <button class="btn" id="btn-reset-filters" type="button">重置</button>
-              <span class="muted-small" id="table-count">显示 0 / 0 条</span>
+              <button class="btn" id="btn-reset-filters" type="button">清除筛选</button>
+              <span class="muted-small table-count-pill" id="table-count">显示 0 / 0 条</span>
+              <div class="dt-col-vis-wrap">
+                <button class="btn btn-sm dt-col-vis-btn" id="btn-col-vis" type="button" title="自定义显示或隐藏表格列">
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" width="14" height="14" aria-hidden="true">
+                    <path d="M3 5h14M3 10h14M3 15h14" stroke-linecap="round" />
+                    <circle cx="7" cy="5" r="1.8" fill="var(--surface)" />
+                    <circle cx="13" cy="10" r="1.8" fill="var(--surface)" />
+                    <circle cx="9" cy="15" r="1.8" fill="var(--surface)" />
+                  </svg>
+                  <span>显示列</span>
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" width="12" height="12" aria-hidden="true">
+                    <path d="M5.5 7.5L10 12l4.5-4.5" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                </button>
+                <div class="dt-dropdown-menu" id="col-vis-menu" hidden>
+                  <div class="dt-menu-title">切换显示列</div>
+                  <div id="col-vis-list"></div>
+                  <div class="dt-menu-sep"></div>
+                  <button class="dt-menu-item dt-menu-reset" id="btn-reset-cols" type="button">恢复默认列与宽度</button>
+                </div>
+              </div>
             </div>
-          </section>
 
-          <section class="table-card">
-            <div class="table-scroll" id="table-scroll">
-              <table class="proxy-table" id="proxy-table">
-                <thead>
-                  <tr>
-                    <th class="col-check" data-col="check"><input type="checkbox" id="check-all" /></th>
-                    <th data-col="addr" class="resizable">代理地址 / 节点</th>
-                    <th data-col="proto" class="resizable">协议</th>
-                    <th data-col="status" class="resizable">状态</th>
-                    <th data-col="latency" class="resizable">延迟</th>
-                    <th data-col="anon" class="resizable">匿名度</th>
-                    <th data-col="res" class="resizable">出口属性</th>
-                    <th data-col="exit" class="resizable">地区 / 出口 IP</th>
-                    <th data-col="source" class="resizable">来源</th>
-                    <th data-col="actions" class="resizable">操作</th>
-                  </tr>
-                </thead>
-                <tbody id="proxy-tbody"></tbody>
-              </table>
-              <div class="empty-state" id="table-empty">
-                <div class="spinner" id="table-spinner" hidden></div>
-                <div class="empty-title" id="empty-title">暂无代理数据</div>
-                <div class="empty-desc" id="empty-desc">点击上方「运行自动流水线」开始从已启用来源采集并验证代理。</div>
+            <!-- Action Toolbar -->
+            <div class="action-row">
+              <div class="action-left">
+                <button class="btn btn-primary" id="btn-run-pipeline" type="button">运行自动流水线</button>
+                <button class="btn" id="btn-verify-selected" type="button">验证选中</button>
+                <button class="btn" id="btn-copy-selected" type="button" title="将勾选的多条节点按行复制到剪贴板">复制选中</button>
+                <button class="btn" id="btn-verify-all" type="button">验证全部</button>
+                <button class="btn" id="btn-open-export" type="button">导出</button>
+                <button class="btn btn-danger-soft" id="btn-clear-failed" type="button" title="一键清理已失效和已过期节点（默认仅清理公开池，保护订阅节点）">清理失效/过期</button>
+              </div>
+              <button class="btn btn-danger-outline" id="btn-cancel" type="button" disabled>取消任务</button>
+            </div>
+
+            <!-- Category Chip Bars -->
+            <div class="chip-bar-wrap">
+              <div class="chip-row" id="chip-bar-sources"></div>
+              <div class="chip-row" id="chip-bar-protocols"></div>
+              <div class="chip-row" id="chip-bar-countries"></div>
+            </div>
+
+            <!-- Dual-lane Progress -->
+            <div class="progress-wrap" id="progress-wrap">
+              <div class="progress-meta">
+                <span id="progress-text">当前空闲 · 等待任务</span>
+                <span id="progress-pct"></span>
+              </div>
+              <div class="progress-bar">
+                <div class="progress-fill" id="progress-fill" style="width: 0%"></div>
+              </div>
+              <div class="lane-progress-sub" id="sub-lane-progress" hidden>
+                <div class="progress-meta">
+                  <span id="sub-progress-text">订阅队列空闲</span>
+                  <span style="display:inline-flex;align-items:center;gap:8px">
+                    <span id="sub-progress-pct"></span>
+                    <button class="btn-text" style="color:var(--danger);padding:0 4px;font-size:11px" id="btn-cancel-sub" type="button">取消订阅测速</button>
+                  </span>
+                </div>
+                <div class="progress-bar">
+                  <div class="progress-fill is-sub" id="sub-progress-fill" style="width: 0%"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Full-Width Proxy Data Table -->
+            <div class="table-wrap">
+              <div class="table-scroll" id="table-scroll">
+                <table class="proxy-table" id="proxy-table">
+                  <thead>
+                    <tr>
+                      <th class="col-check" data-col="check"><input type="checkbox" id="check-all" class="dt-checkbox" aria-label="全选当前页" /></th>
+                      <th data-col="addr" class="resizable"><div class="dt-th-inner"><button class="dt-sort-btn" data-sort-col="addr" type="button"><span>代理地址 / 节点</span><span class="dt-sort-icon" aria-hidden="true"></span></button><button class="dt-filter-btn" data-filter-col="addr" type="button" title="按关键词筛选" aria-label="按关键词筛选"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 3.2h11.6L9.4 8.3v3.8l-2.8 1.4V8.3L2.2 3.2z"/></svg></button></div></th>
+                      <th data-col="proto" class="resizable"><div class="dt-th-inner"><button class="dt-sort-btn" data-sort-col="proto" type="button"><span>协议</span><span class="dt-sort-icon" aria-hidden="true"></span></button><button class="dt-filter-btn" data-filter-col="proto" type="button" title="按协议筛选" aria-label="按协议筛选"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 3.2h11.6L9.4 8.3v3.8l-2.8 1.4V8.3L2.2 3.2z"/></svg></button></div></th>
+                      <th data-col="status" class="resizable"><div class="dt-th-inner"><button class="dt-sort-btn" data-sort-col="status" type="button"><span>状态</span><span class="dt-sort-icon" aria-hidden="true"></span></button><button class="dt-filter-btn" data-filter-col="status" type="button" title="按状态筛选" aria-label="按状态筛选"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 3.2h11.6L9.4 8.3v3.8l-2.8 1.4V8.3L2.2 3.2z"/></svg></button></div></th>
+                      <th data-col="latency" class="resizable"><div class="dt-th-inner"><button class="dt-sort-btn" data-sort-col="latency" type="button"><span>延迟</span><span class="dt-sort-icon" aria-hidden="true"></span></button><button class="dt-filter-btn" data-filter-col="latency" type="button" title="按延迟上限筛选" aria-label="按延迟上限筛选"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 3.2h11.6L9.4 8.3v3.8l-2.8 1.4V8.3L2.2 3.2z"/></svg></button></div></th>
+                      <th data-col="anon" class="resizable"><div class="dt-th-inner"><button class="dt-sort-btn" data-sort-col="anon" type="button"><span>匿名度</span><span class="dt-sort-icon" aria-hidden="true"></span></button><button class="dt-filter-btn" data-filter-col="anon" type="button" title="按匿名度筛选" aria-label="按匿名度筛选"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 3.2h11.6L9.4 8.3v3.8l-2.8 1.4V8.3L2.2 3.2z"/></svg></button></div></th>
+                      <th data-col="res" class="resizable"><div class="dt-th-inner"><button class="dt-sort-btn" data-sort-col="res" type="button"><span>出口属性</span><span class="dt-sort-icon" aria-hidden="true"></span></button><button class="dt-filter-btn" data-filter-col="res" type="button" title="按出口属性筛选" aria-label="按出口属性筛选"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 3.2h11.6L9.4 8.3v3.8l-2.8 1.4V8.3L2.2 3.2z"/></svg></button></div></th>
+                      <th data-col="exit" class="resizable"><div class="dt-th-inner"><button class="dt-sort-btn" data-sort-col="exit" type="button"><span>地区 / 出口 IP</span><span class="dt-sort-icon" aria-hidden="true"></span></button><button class="dt-filter-btn" data-filter-col="exit" type="button" title="按国家/地区筛选" aria-label="按国家/地区筛选"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 3.2h11.6L9.4 8.3v3.8l-2.8 1.4V8.3L2.2 3.2z"/></svg></button></div></th>
+                      <th data-col="source" class="resizable"><div class="dt-th-inner"><button class="dt-sort-btn" data-sort-col="source" type="button"><span>来源</span><span class="dt-sort-icon" aria-hidden="true"></span></button><button class="dt-filter-btn" data-filter-col="source" type="button" title="按来源/订阅筛选" aria-label="按来源/订阅筛选"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 3.2h11.6L9.4 8.3v3.8l-2.8 1.4V8.3L2.2 3.2z"/></svg></button></div></th>
+                      <th data-col="actions" class="th-actions">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="proxy-tbody"></tbody>
+                </table>
+                <div class="empty-state" id="table-empty">
+                  <div class="spinner" id="table-spinner" hidden></div>
+                  <div class="empty-title" id="empty-title">暂无代理数据</div>
+                  <div class="empty-desc" id="empty-desc">点击上方「运行自动流水线」开始从已启用来源采集并验证代理。</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Data Table Pagination Footer -->
+            <div class="dt-footer" id="dt-footer">
+              <div class="dt-footer-left">
+                <span id="dt-sel-summary">已选 0 / 共 0 条</span>
+                <button class="link-btn" id="btn-clear-selection" type="button" hidden>清空勾选</button>
+              </div>
+              <div class="dt-footer-right">
+                <label class="dt-pagesize-label">
+                  <span>每页</span>
+                  <select class="select select-compact" id="dt-page-size" aria-label="每页条数">
+                    <option value="20">20 条</option>
+                    <option value="50" selected>50 条</option>
+                    <option value="100">100 条</option>
+                    <option value="200">200 条</option>
+                  </select>
+                </label>
+                <span class="dt-page-info" id="dt-page-info">第 1 / 1 页</span>
+                <div class="dt-page-btns">
+                  <button class="dt-page-btn" id="btn-page-first" type="button" title="第一页" aria-label="第一页">&laquo;</button>
+                  <button class="dt-page-btn" id="btn-page-prev" type="button" title="上一页" aria-label="上一页">&lsaquo;</button>
+                  <button class="dt-page-btn" id="btn-page-next" type="button" title="下一页" aria-label="下一页">&rsaquo;</button>
+                  <button class="dt-page-btn" id="btn-page-last" type="button" title="最后一页" aria-label="最后一页">&raquo;</button>
+                </div>
               </div>
             </div>
           </section>
         </div>
 
-        <!-- TAB 2: Multi-port Local Gateways -->
+        <!-- VIEW 2: Multi-port Local Gateways -->
         <div class="tab-view" id="view-gateways" hidden>
-          <section class="toolbar-card">
-            <div class="action-row">
+          <section class="console-card">
+            <div class="action-row" style="margin-bottom:10px">
               <div>
                 <h2 class="section-title">本地多端口出口网关</h2>
-                <div class="sched-sub">每个端口同时自动识别 <code>HTTP/HTTPS (CONNECT)</code> 和 <code>SOCKS5</code> 入站，后端可无缝调度公开池与加密订阅节点。</div>
+                <div class="sched-sub">每个端口同时自动识别 <code>HTTP/HTTPS (CONNECT)</code> 和 <code>SOCKS5</code> 入站，支持热生效新增/编辑/锁定单节点，并自动生成局域网 / 内网 / 容器名三种复制地址。</div>
               </div>
-              <div style="display:flex;gap:8px;align-items:center">
+              <div style="display:flex;gap:8px;flex-shrink:0">
                 <button class="btn" id="btn-open-ip-logs" type="button">IP 变更记录</button>
                 <button class="btn btn-primary" id="btn-add-gateway" type="button">+ 新增出口端口</button>
               </div>
             </div>
             <div class="sidecar-bar" id="gw-mihomo-bar">
-              <div>
+              <div class="sidecar-info">
                 <span class="sched-dot" id="mihomo-dot"></span>
                 <strong id="mihomo-title">Mihomo 边车：检测中…</strong>
                 <span class="muted-small" id="mihomo-meta"></span>
               </div>
-              <button class="btn" id="btn-restart-mihomo" type="button">重载边车</button>
+              <button class="btn btn-sm" id="btn-restart-mihomo" type="button">重载边车</button>
             </div>
           </section>
 
           <section class="card-grid" id="gateways-grid"></section>
         </div>
 
-        <!-- TAB 3: Subscriptions -->
+        <!-- VIEW 3: Subscriptions -->
         <div class="tab-view" id="view-subscriptions" hidden>
-          <section class="toolbar-card">
-            <div class="action-row">
+          <section class="console-card">
+            <div class="action-row" style="margin-bottom:10px">
               <div>
                 <h2 class="section-title">订阅解析与导入</h2>
                 <div class="sched-sub">支持 Clash / Mihomo YAML、Base64 通用订阅、<code>vmess://</code>、<code>vless://</code>、<code>trojan://</code>、<code>ss://</code>、<code>hysteria2://</code>、<code>tuic://</code>、<code>anytls://</code> 及标准 HTTP/SOCKS5 列表。</div>
@@ -274,7 +430,7 @@
                 <input class="input" id="sub-name" placeholder="订阅名称（批量导入可留空，自动按域名命名）" />
                 <input class="input sub-url-input" id="sub-url" placeholder="单条订阅 URL（如有多条订阅请直接每行一条粘贴到下方文本框）" />
               </div>
-              <textarea class="sub-textarea" id="sub-content" placeholder="支持一次粘贴多条订阅 URL（每行一条），或直接粘贴 Clash YAML、Base64 文本、逐行节点链接（vmess:// / vless:// / trojan:// / ss:// / hy2:// / socks5://）…"></textarea>
+              <textarea class="sub-textarea" id="sub-content" placeholder="支持一次粘贴多条订阅 URL（每行一条），或直接粘贴 Clash YAML、Base64 文本、逐行节点链接（vmess:// / vless:// / trojan:// / ss:// / hy2:// / anytls:// / socks5://）…"></textarea>
               <div class="action-row">
                 <label class="checkbox-label">
                   <input type="checkbox" id="sub-auto-probe" checked />
@@ -285,7 +441,7 @@
             </div>
           </section>
 
-          <section class="toolbar-card sub-sched-card">
+          <section class="console-card sub-sched-card">
             <div class="sub-sched-row">
               <div class="sub-sched-info">
                 <div class="sched-title">订阅自动维护</div>
@@ -320,57 +476,243 @@
             </div>
           </section>
 
-          <section class="table-card sub-list-card">
+          <section class="console-card sub-list-card">
             <div class="sub-list-header">已保存订阅</div>
             <div class="sub-list-body" id="subscriptions-list"></div>
           </section>
         </div>
+
+        <!-- VIEW 4: Source Management -->
+        <div class="tab-view" id="view-sources" hidden>
+          <section class="console-card">
+            <div class="action-row" style="margin-bottom:8px">
+              <div>
+                <h2 class="section-title">公开来源管理</h2>
+                <div class="sched-sub">仅采集已启用且通过校验的来源；与后台调度共用 <code>sources.toml</code>，点击协议标签可直接跳转到代理池筛选。</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
+                <span class="inline-summary-pill" id="sources-summary">0 个来源 · 0 个可采集</span>
+                <button class="btn btn-primary" data-open-toml="1" type="button">编辑 sources.toml</button>
+              </div>
+            </div>
+            <div class="notice-banner" id="sources-notice">正在加载来源配置…</div>
+          </section>
+
+          <section class="sources-grid" id="sources-list"></section>
+        </div>
+
+        <!-- VIEW 5: Live Logs -->
+        <div class="tab-view" id="view-logs" hidden>
+          <section class="console-card log-page-card">
+            <div class="console-card-head" style="margin-bottom:10px">
+              <div class="card-head-left">
+                <h2>实时运行日志</h2>
+                <span class="muted-small">自动保留最近 2000 条记录</span>
+              </div>
+              <div class="log-tools">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="log-autoscroll" checked />
+                  <span>自动滚动</span>
+                </label>
+                <button class="btn btn-sm" id="btn-clear-logs" type="button">清空日志</button>
+              </div>
+            </div>
+            <div class="log-box" id="log-box"></div>
+          </section>
+        </div>
+
+        <!-- VIEW 6: Fetch Proxy Settings -->
+        <div class="tab-view" id="view-fetchproxy" hidden>
+          <section class="console-card fp-page-card">
+            <div class="action-row" style="margin-bottom:4px">
+              <div>
+                <h2 class="section-title">拉取前置代理设置</h2>
+                <div class="sched-sub">只对「拉取公开代理来源」和「拉取其他订阅链接」生效；<b>不影响系统全局代理、不影响节点探测、也不影响出口网关</b>。</div>
+              </div>
+              <div style="display:flex;gap:8px;flex-shrink:0">
+                <button class="btn" id="btn-test-fp" type="button">测试前置代理</button>
+                <button class="btn btn-primary" id="btn-save-fp" type="button">保存并应用</button>
+              </div>
+            </div>
+
+            <div class="detail-last-banner ok" id="fp-test-banner" hidden style="margin:0"></div>
+
+            <div class="form-group">
+              <label>前置代理模式（点击变绿选中）</label>
+              <div class="picker-chips" id="fp-mode-chips">
+                <button class="chip-btn" type="button" data-fp-mode="direct">直连（不用前置）</button>
+                <button class="chip-btn" type="button" data-fp-mode="sub_pick">使用订阅节点</button>
+                <button class="chip-btn" type="button" data-fp-mode="custom">自定义代理地址</button>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label>生效范围</label>
+              <div style="display:flex;gap:18px;flex-wrap:wrap">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="fp-apply-sources" checked />
+                  <span>用于拉取公开代理来源（GitHub / 公开 API）</span>
+                </label>
+                <label class="checkbox-label">
+                  <input type="checkbox" id="fp-apply-subs" checked />
+                  <span>用于拉取其他订阅链接</span>
+                </label>
+                <label class="checkbox-label">
+                  <input type="checkbox" id="fp-auto-fallback" checked />
+                  <span>拉取失败时自动回退（同订阅备用节点 → 其他订阅 → 直连）</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="form-group" id="fp-sub-group" hidden>
+              <label>第 1 步：选择订阅（用于筛选下面的节点）</label>
+              <div class="picker-chips" id="fp-sub-chips"></div>
+            </div>
+
+            <div class="form-group" id="fp-node-group" hidden>
+              <label id="fp-node-label">第 2 步：选择节点（自动选最快，或锁定单个节点）</label>
+              <div class="picker-chips fp-page-chips" id="fp-node-chips"></div>
+            </div>
+
+            <div class="form-group" id="fp-custom-group" hidden>
+              <label>自定义前置代理地址</label>
+              <input class="input" id="fp-custom-url" placeholder="例如：http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" style="max-width:520px" />
+            </div>
+          </section>
+        </div>
+
+        <!-- VIEW 7: Notifications & Security Settings -->
+        <div class="tab-view" id="view-settings" hidden>
+          <div class="settings-grid">
+            <section class="console-card fp-page-card">
+              <div class="action-row" style="margin-bottom:4px">
+                <div>
+                  <h2 class="section-title">异常告警通知</h2>
+                  <div class="sched-sub">支持飞书 / 钉钉 / 企业微信 / Discord / 通用 Webhook 以及 Telegram Bot。核心出口连续失败或在线订阅更新失败时自动推送（内置冷却防刷屏）。</div>
+                </div>
+                <div style="display:flex;gap:8px;flex-shrink:0">
+                  <button class="btn" id="btn-test-notify" type="button">测试推送</button>
+                  <button class="btn btn-primary" id="btn-save-notify" type="button">保存告警</button>
+                </div>
+              </div>
+
+              <label class="checkbox-label">
+                <input type="checkbox" id="notify-enabled" />
+                <span>启用异常告警推送</span>
+              </label>
+
+              <div class="form-group">
+                <div class="picker-label-row">
+                  <label>Webhook URL（自动识别飞书 / 钉钉 / 企微 / Discord）</label>
+                  <button class="link-btn" id="btn-clear-webhook" type="button" hidden style="font-size:11.5px;padding:0;color:var(--danger)">清除已存 Webhook</button>
+                </div>
+                <input class="input" id="notify-webhook" type="url" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
+                <span class="muted-small" id="notify-webhook-hint">未配置</span>
+              </div>
+
+              <div class="form-grid-2">
+                <div class="form-group">
+                  <div class="picker-label-row">
+                    <label>Telegram Bot Token（可选）</label>
+                    <button class="link-btn" id="btn-clear-tg" type="button" hidden style="font-size:11.5px;padding:0;color:var(--danger)">清除 Token</button>
+                  </div>
+                  <input class="input" id="notify-tg-token" type="password" placeholder="留空表示不修改" autocomplete="new-password" />
+                  <span class="muted-small" id="notify-tg-hint">未配置</span>
+                </div>
+                <div class="form-group">
+                  <label>Telegram Chat ID（可选）</label>
+                  <input class="input" id="notify-tg-chat" type="text" placeholder="如：-1001234567890" />
+                </div>
+              </div>
+
+              <div class="form-grid-2">
+                <div class="form-group">
+                  <label>网关连续失败告警阈值（次）</label>
+                  <input class="input" id="notify-threshold" type="number" min="1" max="50" value="3" />
+                </div>
+                <div class="form-group">
+                  <label>同类告警冷却间隔（分钟）</label>
+                  <input class="input" id="notify-cooldown" type="number" min="1" max="1440" value="15" />
+                </div>
+              </div>
+
+              <div class="detail-last-banner ok" id="notify-test-banner" hidden style="margin:0"></div>
+            </section>
+
+            <section class="console-card fp-page-card">
+              <div class="action-row" style="margin-bottom:4px">
+                <div>
+                  <h2 class="section-title">面板与出口鉴权（可选）</h2>
+                  <div class="sched-sub">局域网内默认均<b>关闭</b>，免密最方便；如后续反代到公网或共享给他人，可按需开启。开启出口鉴权后，所有客户端需携带用户名密码连接代理端口。</div>
+                </div>
+                <button class="btn btn-primary" id="btn-save-auth" type="button">保存安全设置</button>
+              </div>
+
+              <div class="form-group">
+                <div class="picker-label-row">
+                  <label>Web 面板登录密码</label>
+                  <span class="badge badge-pending" id="auth-panel-status">未启用</span>
+                </div>
+                <div style="display:flex;gap:8px;align-items:center">
+                  <input class="input" id="auth-panel-pwd" type="password" placeholder="输入新密码（至少 4 位），留空表示不修改" autocomplete="new-password" style="flex:1" />
+                  <button class="btn btn-danger-soft" id="btn-clear-panel-pwd" type="button" hidden>关闭密码</button>
+                </div>
+                <span class="muted-small">使用 PBKDF2-SHA256 哈希存储，Cookie 为 HttpOnly 会话，有效期 30 天。</span>
+              </div>
+
+              <div class="form-group">
+                <div class="picker-label-row">
+                  <label>出口网关代理鉴权（HTTP Basic / SOCKS5 账密）</label>
+                  <span class="badge badge-pending" id="auth-proxy-status">未启用</span>
+                </div>
+                <div class="form-grid-2">
+                  <input class="input" id="auth-proxy-user" type="text" placeholder="代理用户名" autocomplete="off" />
+                  <input class="input" id="auth-proxy-pwd" type="password" placeholder="代理密码（留空表示保留原密码）" autocomplete="new-password" />
+                </div>
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+                  <span class="muted-small">开启后若使用会话粘性，用户名可填 <code>用户名-sess-会话名</code>；不开启则继续免密直连。</span>
+                  <button class="btn btn-sm btn-danger-soft" id="btn-clear-proxy-auth" type="button" hidden>关闭出口鉴权</button>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
       </main>
 
-      <!-- Right: Proxy Detail + Live Logs -->
-      <aside class="panel panel-right">
-        <div class="detail-pane">
-          <div class="panel-header">
-            <h2>代理详情</h2>
-            <div class="detail-head-actions">
-              <button class="btn-text" id="btn-test-detail" type="button" disabled>测试</button>
-              <button class="btn-text" id="btn-set-exit" type="button" disabled style="color:var(--primary)" title="为当前节点一键创建固定对外出口端口（Pinned 锁定），并在「出口网关」中显示">设为出口</button>
-            </div>
-          </div>
-          <div class="detail-body" id="detail-body">
-            <div class="detail-empty">
-              <div class="detail-empty-icon">RP</div>
-              <div class="empty-title">选择一条代理</div>
-              <div class="empty-desc">在中间表格中点击任意一行，查看完整字段、出口归属、ASN 与验证历史。</div>
-            </div>
-          </div>
+      <!-- Bottom Status Bar -->
+      <footer class="statusbar">
+        <div id="footer-left">空闲 · 准备就绪</div>
+        <div class="footer-right">
+          <span id="footer-db">数据库 —</span>
+          <span id="footer-time">当前时间 —</span>
         </div>
-
-        <div class="log-pane">
-          <div class="panel-header">
-            <h2>实时日志</h2>
-            <div class="log-tools">
-              <label class="checkbox-label">
-                <input type="checkbox" id="log-autoscroll" checked />
-                <span>自动滚动</span>
-              </label>
-              <button class="btn-text" id="btn-clear-logs" type="button">清空</button>
-            </div>
-          </div>
-          <div class="log-box" id="log-box"></div>
-        </div>
-      </aside>
+      </footer>
     </div>
-
-    <!-- Bottom Status Bar -->
-    <footer class="statusbar">
-      <div id="footer-left">空闲 · 准备就绪</div>
-      <div class="footer-right">
-        <span id="footer-db">数据库 —</span>
-        <span id="footer-time">当前时间 —</span>
-      </div>
-    </footer>
   </div>
+
+  <!-- Slide-Over Proxy Detail Drawer -->
+  <div class="detail-drawer-backdrop" id="detail-drawer-backdrop" hidden></div>
+  <aside class="detail-drawer" id="detail-drawer" hidden aria-label="代理详情">
+    <div class="detail-drawer-header">
+      <h2>代理详情</h2>
+      <div class="detail-head-actions">
+        <button class="btn btn-sm" id="btn-test-detail" type="button" disabled>测试</button>
+        <button class="btn btn-sm btn-primary" id="btn-set-exit" type="button" disabled title="为当前节点一键创建固定对外出口端口（Pinned 锁定），并在「出口网关」中显示">设为出口</button>
+        <button class="icon-btn" id="btn-close-detail" type="button" title="关闭详情 (Esc)" aria-label="关闭详情">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" width="15" height="15">
+            <path d="M5 5l10 10M15 5L5 15" stroke-linecap="round" />
+          </svg>
+        </button>
+      </div>
+    </div>
+    <div class="detail-body" id="detail-body">
+      <div class="detail-empty">
+        <div class="detail-empty-icon">PH</div>
+        <div class="empty-title">选择一条代理</div>
+        <div class="empty-desc">在列表中点击任意一行，查看完整字段、出口归属、ASN 与验证历史。</div>
+      </div>
+    </div>
+  </aside>
 
   <!-- Export Modal -->
   <div class="modal-backdrop" id="export-modal" hidden>
@@ -526,69 +868,16 @@
             <span class="muted-small" id="gw-pin-selected-label">未锁定节点（按上方筛选条件轮换/调度）</span>
             <input class="input" id="gw-pinned" type="number" min="1" placeholder="或手填ID" style="width:104px;height:26px;font-size:11.5px;margin-left:auto" />
           </div>
+          <label class="checkbox-label" style="margin-top:4px">
+            <input type="checkbox" id="gw-pin-fallback" />
+            <span>主节点故障时自动备援（优先同来源/同地区最快节点，主节点恢复后自动切回）</span>
+          </label>
         </div>
         <div class="form-error" id="gw-error" hidden></div>
       </div>
       <div class="modal-footer">
         <button class="btn" data-close-modal="gw-modal" type="button">取消</button>
         <button class="btn btn-primary" id="btn-save-gw" type="button">保存并应用</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- Fetch Proxy Modal -->
-  <div class="modal-backdrop" id="fp-modal" hidden>
-    <div class="modal modal-lg">
-      <div class="modal-header">
-        <h3>拉取前置代理设置（仅用于拉取来源与订阅）</h3>
-        <button class="btn-text" data-close-modal="fp-modal" type="button">关闭</button>
-      </div>
-      <div class="modal-body">
-        <p class="muted-small" style="margin:0">只对「拉取公开代理来源」和「拉取其他订阅链接」生效；<b>不影响系统全局代理、不影响节点探测、也不影响出口网关</b>。</p>
-        <div class="form-group">
-          <label>前置代理模式（点击变绿选中）</label>
-          <div class="picker-chips" id="fp-mode-chips">
-            <button class="chip-btn" type="button" data-fp-mode="direct">直连（不用前置）</button>
-            <button class="chip-btn" type="button" data-fp-mode="sub_pick">使用订阅节点</button>
-            <button class="chip-btn" type="button" data-fp-mode="custom">自定义代理地址</button>
-          </div>
-        </div>
-
-        <div class="form-group" id="fp-sub-group" hidden>
-          <label>第 1 步：选择订阅（用于筛选下面的节点）</label>
-          <div class="picker-chips" id="fp-sub-chips"></div>
-        </div>
-
-        <div class="form-group" id="fp-node-group" hidden>
-          <label id="fp-node-label">第 2 步：选择节点（自动选最快，或锁定单个节点）</label>
-          <div class="picker-chips picker-scroll" id="fp-node-chips"></div>
-        </div>
-
-        <div class="form-group" id="fp-custom-group" hidden>
-          <label>自定义前置代理地址</label>
-          <input class="input" id="fp-custom-url" placeholder="例如：http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" />
-        </div>
-
-        <div class="form-group">
-          <label>生效范围</label>
-          <div style="display:flex;gap:16px;flex-wrap:wrap">
-            <label class="checkbox-label">
-              <input type="checkbox" id="fp-apply-sources" checked />
-              <span>用于拉取公开代理来源（GitHub / 公开 API）</span>
-            </label>
-            <label class="checkbox-label">
-              <input type="checkbox" id="fp-apply-subs" checked />
-              <span>用于拉取其他订阅链接</span>
-            </label>
-          </div>
-        </div>
-
-        <div class="detail-last-banner ok" id="fp-test-banner" hidden style="margin:0"></div>
-      </div>
-      <div class="modal-footer">
-        <button class="btn" id="btn-test-fp" type="button">测试前置代理</button>
-        <button class="btn" data-close-modal="fp-modal" type="button">取消</button>
-        <button class="btn btn-primary" id="btn-save-fp" type="button">保存并应用</button>
       </div>
     </div>
   </div>
@@ -633,6 +922,37 @@
         <button class="btn" data-close-modal="toml-modal" type="button">取消</button>
         <button class="btn btn-primary" id="btn-save-toml" type="button">保存并重载</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Floating Column Header Filter Popover -->
+  <div class="dt-dropdown-menu dt-filter-menu" id="col-filter-menu" hidden>
+    <div class="dt-filter-head">
+      <span class="dt-menu-title" id="col-filter-title" style="padding:0">筛选</span>
+      <button class="link-btn" id="btn-col-filter-clear" type="button" style="font-size:11.5px;padding:0" hidden>清除</button>
+    </div>
+    <div id="col-filter-body"></div>
+  </div>
+
+  <!-- Floating Row Action Menu (shadcn-style) -->
+  <div class="dt-dropdown-menu dt-row-menu" id="row-action-menu" hidden>
+    <div class="dt-menu-title">节点操作</div>
+    <button class="dt-menu-item" data-row-act="detail" type="button">查看详情</button>
+    <button class="dt-menu-item" data-row-act="test" type="button">单独测速</button>
+    <button class="dt-menu-item" data-row-act="copy" type="button">复制连接地址</button>
+    <div class="dt-menu-sep"></div>
+    <button class="dt-menu-item dt-menu-accent" data-row-act="set-exit" type="button">一键设为固定出口</button>
+  </div>
+
+  <!-- Optional Panel Password Login Overlay -->
+  <div class="login-overlay" id="login-overlay" hidden>
+    <div class="login-card">
+      <div class="brand-badge" style="margin-bottom:4px">PH</div>
+      <h2 style="margin:0;font-size:17px">Proxy Pool Hub</h2>
+      <p class="muted-small" style="margin:2px 0 10px">已启用面板密码保护，请输入密码继续。</p>
+      <input class="input" id="login-password" type="password" placeholder="输入面板密码" autocomplete="current-password" style="width:100%" />
+      <div class="form-error" id="login-error" hidden style="width:100%"></div>
+      <button class="btn btn-primary" id="btn-do-login" type="button" style="width:100%">登录</button>
     </div>
   </div>
 

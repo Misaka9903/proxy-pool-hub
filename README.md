@@ -1,6 +1,6 @@
 # Proxy Pool Hub（代理池中枢）
 
-> 当前版本：**`v0.1.0`**
+> 当前版本：**`v0.2.0`**
 
 轻量、可自托管的代理池采集、校验、桥接与多端口出口调度工作台（除解析 YAML 的 `pyyaml` 外，前后端均为**零第三方依赖**），支持：
 
@@ -9,7 +9,11 @@
 - **自动自带 `mihomo`（`v1.19.35`）**：GHCR 多架构 Docker 镜像已内置 `mihomo`（`linux/amd64-compatible` 与 `linux/arm64`）；本机直跑或零构建模式缺失 `mihomo` 时也会自动从官方 Release 下载到 `data/bin/`（可通过 `RPP_AUTO_DOWNLOAD_MIHOMO=0` 关闭）。
 - **双队列并行调度**：`public`（公开池）与 `sub`（订阅）独立队列并行测速，公开池 45 分钟 TTL，订阅节点不自动过期且支持一键「清理失效」防误删保护。
 - **热生效多端口 HTTP/SOCKS5 网关**：每个端口自适应 `HTTP/HTTPS CONNECT` 与 `SOCKS5`，支持 `rotate` / `fastest` / `sticky` / `session` / `pinned`（可视化点选与详情一键「设为出口」），动态提供局域网 / 内网 / 容器名三行复制入口。
-- **拉取前置代理（Scoped Fetch Proxy）**：仅作用于拉取公开源与订阅链接，不影响探测与出口网关。
+- **拉取前置代理（Scoped Fetch Proxy）**：独立全宽设置页，仅作用于拉取公开源与订阅链接，支持**失败自动回退**（指定节点 → 同订阅备用 → 其他订阅 → 直连）。
+- **Pinned 主备故障转移**：锁定单节点的出口网关可勾选「主节点故障时自动备援」，主节点故障冷却时自动切至同来源/同地区最快节点，恢复后自动切回。
+- **shadcn/ui 风格 Data Table**：左侧可折叠导航控制台、自然自适应列宽与按需拖拽（无回弹、带纵向分割线）、8 列漏斗多值/延迟上限筛选、表头排序、显示列开关、行操作下拉菜单及服务端分页。
+- **异常告警与可选鉴权**：内置「通知与安全」页面，支持飞书 / 钉钉 / 企业微信 / Discord / 通用 Webhook 及 Telegram 告警（含连续失败阈值与冷却防刷屏）；可选开启 Web 面板登录密码（PBKDF2-SHA256 + HttpOnly Cookie）与出口端口 HTTP Basic / SOCKS5 账密鉴权（默认均关闭）。
+- **一键清理失效/过期**：默认仅清理公开池的 `failed` + `expired` 僵尸节点并展示明细条数，保护用户订阅节点。
 
 ## 文档
 
@@ -21,11 +25,8 @@
 ### 方式 1：Docker（GHCR 成品镜像 · 推荐）
 
 ```bash
-# 私有仓库首次拉取前先登录 GHCR
-echo "<GITHUB_PAT>" | docker login ghcr.io -u niyouqianma --password-stdin
-
 # 拉取并启动（内置 mihomo v1.19.35 与 pyyaml，支持 amd64 / arm64）
-docker pull ghcr.io/niyouqianma/proxy-pool-hub:0.1.0
+docker pull ghcr.io/niyouqianma/proxy-pool-hub:0.2.0
 docker compose up -d
 ```
 

@@ -24,7 +24,53 @@
     testingIds: new Set(),
     testingGwIds: new Set(),
     subSchedDirty: false,
+    page: 1,
+    pageSize: (() => {
+      const n = Number(localStorage.getItem("rpp_page_size_v1") || 50);
+      return [20, 50, 100, 200].includes(n) ? n : 50;
+    })(),
+    totalItems: 0,
+    sortCol: "",
+    sortDir: "asc",
+    colVis: null,
+    rowMenuProxyId: null,
+    lastStats: {},
+    sourcesPayload: null,
+    colFilters: { proto: [], status: [], anon: [], res: [], exit: [], source: [], maxLatency: 0 },
+    activeFilterCol: null,
   };
+
+  const TABLE_COLS = [
+    { key: "proto", label: "协议" },
+    { key: "status", label: "状态" },
+    { key: "latency", label: "延迟" },
+    { key: "anon", label: "匿名度" },
+    { key: "res", label: "出口属性" },
+    { key: "exit", label: "地区 / 出口 IP" },
+    { key: "source", label: "来源" },
+    { key: "actions", label: "操作" },
+  ];
+  const COL_VIS_KEY = "rpp_col_vis_v1";
+  const PAGE_SIZE_KEY = "rpp_page_size_v1";
+
+  function loadColVis() {
+    const def = {};
+    TABLE_COLS.forEach((c) => { def[c.key] = true; });
+    try {
+      const saved = JSON.parse(localStorage.getItem(COL_VIS_KEY) || "{}");
+      if (saved && typeof saved === "object") {
+        TABLE_COLS.forEach((c) => {
+          if (typeof saved[c.key] === "boolean") def[c.key] = saved[c.key];
+        });
+      }
+    } catch {}
+    return def;
+  }
+
+  function saveColVis(vis) {
+    try { localStorage.setItem(COL_VIS_KEY, JSON.stringify(vis)); } catch {}
+  }
+  state.colVis = loadColVis();
 
   const CN_COUNTRY_NAMES = {
     US: "美国", JP: "日本", HK: "香港", TW: "台湾", SG: "新加坡", KR: "韩国", CN: "中国",
@@ -55,44 +101,410 @@
   };
 
   const DEFAULT_COL_WIDTHS = {
-    check: 34,
-    addr: 220,
-    proto: 76,
-    status: 72,
-    latency: 80,
-    anon: 68,
-    res: 78,
-    exit: 170,
-    source: 150,
-    actions: 102,
+    check: 40,
+    addr: 290,
+    proto: 90,
+    status: 88,
+    latency: 92,
+    anon: 78,
+    res: 90,
+    exit: 215,
+    source: 170,
+    actions: 138,
   };
-  const COL_WIDTHS_KEY = "rpp_col_widths_v1";
+  const COL_WIDTHS_KEY = "rpp_col_widths_v3";
 
   function loadColWidths() {
     try {
-      const saved = JSON.parse(localStorage.getItem(COL_WIDTHS_KEY) || "{}");
-      if (saved && typeof saved === "object") {
-        return { ...DEFAULT_COL_WIDTHS, ...saved };
+      const saved = JSON.parse(localStorage.getItem(COL_WIDTHS_KEY) || "null");
+      if (saved && typeof saved === "object" && Object.keys(saved).length > 0) {
+        return { ...saved, check: 40 };
       }
     } catch {}
-    return { ...DEFAULT_COL_WIDTHS };
+    return null;
   }
 
   function saveColWidths(widths) {
-    try { localStorage.setItem(COL_WIDTHS_KEY, JSON.stringify(widths)); } catch {}
+    try {
+      if (widths) localStorage.setItem(COL_WIDTHS_KEY, JSON.stringify(widths));
+      else localStorage.removeItem(COL_WIDTHS_KEY);
+    } catch {}
+  }
+
+  function clearColWidths() {
+    try { localStorage.removeItem(COL_WIDTHS_KEY); } catch {}
+  }
+
+  function isColVisible(key) {
+    if (key === "check" || key === "addr") return true;
+    return state.colVis ? state.colVis[key] !== false : true;
+  }
+
+  function applyColVisibilityClasses() {
+    const table = $("proxy-table");
+    if (!table) return;
+    table.querySelectorAll("thead th[data-col], tbody td[data-col]").forEach((cell) => {
+      cell.classList.toggle("col-hidden", !isColVisible(cell.dataset.col));
+    });
   }
 
   function applyColWidths(widths) {
     const table = $("proxy-table");
     if (!table) return;
-    let totalW = 0;
-    table.querySelectorAll("thead th[data-col]").forEach((th) => {
+    applyColVisibilityClasses();
+    const allThs = Array.from(table.querySelectorAll("thead th[data-col]"));
+    // Default shadcn/ui natural auto layout: no forced pixel widths, no dumping surplus into addr
+    if (!widths) {
+      table.classList.remove("is-custom-widths");
+      table.style.width = "";
+      allThs.forEach((th) => {
+        th.style.width = "";
+      });
+      return;
+    }
+    table.classList.add("is-custom-widths");
+    const visibleThs = allThs.filter((th) => isColVisible(th.dataset.col));
+    const fillerKey = visibleThs.length > 0 ? visibleThs[visibleThs.length - 1].dataset.col : null;
+    let sumW = 0;
+    allThs.forEach((th) => {
       const key = th.dataset.col;
-      const w = Math.max(key === "check" ? 32 : 48, Math.round(Number(widths[key] || DEFAULT_COL_WIDTHS[key] || 100)));
-      th.style.width = `${w}px`;
-      totalW += w;
+      if (!isColVisible(key)) {
+        th.style.width = "";
+        return;
+      }
+      const w = key === "check"
+        ? 40
+        : (key === "actions"
+            ? Math.max(138, Math.round(Number(widths[key] || DEFAULT_COL_WIDTHS.actions || 138)))
+            : Math.max(56, Math.round(Number(widths[key] || DEFAULT_COL_WIDTHS[key] || 110))));
+      sumW += w;
+      th.style.width = key === fillerKey ? "" : `${w}px`;
     });
-    table.style.width = `${totalW}px`;
+    table.style.width = `${sumW}px`;
+  }
+
+  const FILTER_FUNNEL_SVG = `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 3.2h11.6L9.4 8.3v3.8l-2.8 1.4V8.3L2.2 3.2z"/></svg>`;
+  const FILTER_TITLES = {
+    addr: "筛选代理地址 / 节点",
+    proto: "筛选协议",
+    status: "筛选状态",
+    latency: "筛选延迟上限",
+    anon: "筛选匿名度",
+    res: "筛选出口属性",
+    exit: "筛选国家 / 地区",
+    source: "筛选来源 / 订阅",
+  };
+
+  function getColFilterCount(col) {
+    if (col === "addr") return $("filter-q")?.value.trim() ? 1 : 0;
+    if (col === "latency") return state.colFilters.maxLatency > 0 ? 1 : 0;
+    return (state.colFilters[col] || []).length;
+  }
+
+  function renderFilterButtons() {
+    document.querySelectorAll(".dt-filter-btn[data-filter-col]").forEach((btn) => {
+      const col = btn.dataset.filterCol;
+      const cnt = getColFilterCount(col);
+      btn.classList.toggle("is-filtered", cnt > 0);
+      if (col === "latency" && state.colFilters.maxLatency > 0) {
+        btn.innerHTML = `${FILTER_FUNNEL_SVG}<span class="dt-filter-count">≤${state.colFilters.maxLatency}</span>`;
+      } else if (cnt > 1) {
+        btn.innerHTML = `${FILTER_FUNNEL_SVG}<span class="dt-filter-count">${cnt}</span>`;
+      } else {
+        btn.innerHTML = FILTER_FUNNEL_SVG;
+      }
+    });
+  }
+
+  function syncTopControlsFromColFilters() {
+    const map = [
+      ["filter-protocol", "proto"],
+      ["filter-status", "status"],
+      ["filter-anonymity", "anon"],
+      ["filter-residential", "res"],
+      ["filter-country", "exit"],
+      ["filter-source", "source"],
+    ];
+    for (const [id, key] of map) {
+      const el = $(id);
+      if (!el) continue;
+      const arr = state.colFilters[key] || [];
+      el.value = arr.length === 1 ? arr[0] : "";
+    }
+    renderFilterButtons();
+  }
+
+  function closeColFilterMenu() {
+    const m = $("col-filter-menu");
+    if (m) m.hidden = true;
+    state.activeFilterCol = null;
+  }
+
+  function getColFilterOptions(col) {
+    const chips = state.sourcesPayload?.chips || {};
+    const stats = state.lastStats || {};
+    if (col === "proto") {
+      const protoOrder = ["http", "https", "socks5", "socks4", "vmess", "vless", "trojan", "ss", "hysteria2", "tuic", "anytls"];
+      const byVal = new Map();
+      (chips.protocols || []).forEach((p) => {
+        byVal.set(p.protocol, { value: p.protocol, label: p.protocol.toUpperCase(), count: p.total ?? 0 });
+      });
+      (state.colFilters.proto || []).forEach((v) => {
+        if (!byVal.has(v)) byVal.set(v, { value: v, label: v.toUpperCase(), count: 0 });
+      });
+      return Array.from(byVal.values()).sort((a, b) => {
+        const ia = protoOrder.indexOf(a.value);
+        const ib = protoOrder.indexOf(b.value);
+        return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+      });
+    }
+    if (col === "status") {
+      return [
+        { value: "valid", label: "可用", count: stats.valid ?? 0, dot: "var(--ok)" },
+        { value: "pending", label: "待验证", count: stats.pending ?? 0, dot: "var(--primary)" },
+        { value: "expired", label: "已过期", count: stats.expired ?? 0, dot: "var(--warn)" },
+        { value: "failed", label: "已失效", count: stats.failed ?? 0, dot: "var(--danger)" },
+      ];
+    }
+    if (col === "anon") {
+      return [
+        { value: "elite", label: "高匿 (Elite)" },
+        { value: "anonymous", label: "匿名 (Anonymous)" },
+        { value: "transparent", label: "透明 (Transparent)" },
+        { value: "unknown", label: "未知" },
+      ];
+    }
+    if (col === "res") {
+      return [
+        { value: "residential_any", label: "住宅 / ISP / 移动" },
+        { value: "isp", label: "仅 ISP" },
+        { value: "mobile", label: "仅移动网络" },
+        { value: "datacenter", label: "机房 (Datacenter)" },
+        { value: "unknown", label: "未识别" },
+      ];
+    }
+    if (col === "exit") {
+      const byCc = new Map();
+      (chips.countries || []).forEach((c) => {
+        byCc.set(c.cc, { value: c.cc, label: `${fmtCountryLabel(c.cc, c.cn)} (${c.cc})`, count: c.total ?? 0 });
+      });
+      (state.colFilters.exit || []).forEach((cc) => {
+        if (!byCc.has(cc)) byCc.set(cc, { value: cc, label: `${fmtCountryLabel(cc)} (${cc})`, count: 0 });
+      });
+      return Array.from(byCc.values());
+    }
+    if (col === "source") {
+      const bySid = new Map();
+      (state.sourcesPayload?.subscriptions || []).forEach((sb) => {
+        bySid.set(sb.source_id, { value: sb.source_id, label: `[订阅] ${sb.name}`, count: sb.db_total ?? 0 });
+      });
+      (state.sourcesPayload?.sources || []).forEach((s) => {
+        if (!bySid.has(s.id)) bySid.set(s.id, { value: s.id, label: s.id, count: s.db_total ?? 0 });
+      });
+      (state.sourcesPayload?.db_sources || []).forEach((sid) => {
+        if (!bySid.has(sid)) bySid.set(sid, { value: sid, label: sid, count: null });
+      });
+      (state.colFilters.source || []).forEach((sid) => {
+        if (!bySid.has(sid)) bySid.set(sid, { value: sid, label: sid, count: 0 });
+      });
+      return Array.from(bySid.values());
+    }
+    return [];
+  }
+
+  function renderColFilterBody(col) {
+    const titleEl = $("col-filter-title");
+    const clearBtn = $("btn-col-filter-clear");
+    const body = $("col-filter-body");
+    if (!body) return;
+    if (titleEl) titleEl.textContent = FILTER_TITLES[col] || "筛选";
+    if (clearBtn) clearBtn.hidden = getColFilterCount(col) === 0;
+
+    if (col === "addr") {
+      const cur = $("filter-q")?.value || "";
+      body.innerHTML = `<input class="input dt-filter-search" id="col-filter-addr-input" type="search" placeholder="输入 IP / 节点名 / 端口 / 备注…" value="${esc(cur)}" style="margin-bottom:0" />`;
+      const inp = $("col-filter-addr-input");
+      let t;
+      inp.addEventListener("input", () => {
+        $("filter-q").value = inp.value;
+        renderFilterButtons();
+        if (clearBtn) clearBtn.hidden = !inp.value.trim();
+        clearTimeout(t);
+        t = setTimeout(() => { state.page = 1; refreshAll(false); }, 180);
+      });
+      setTimeout(() => { inp.focus(); }, 20);
+      return;
+    }
+
+    if (col === "latency") {
+      const cur = Number(state.colFilters.maxLatency || 0);
+      const presets = [0, 300, 800, 2000, 5000];
+      body.innerHTML = `
+        <div class="dt-filter-presets">
+          ${presets.map((v) => `<button class="chip-btn ${cur === v ? "is-active" : ""}" data-lat-preset="${v}" type="button">${v === 0 ? "不限" : `≤ ${v}ms`}</button>`).join("")}
+        </div>
+        <div style="display:flex;align-items:center;gap:6px">
+          <input class="input" id="col-filter-lat-input" type="number" min="0" step="50" placeholder="自定义上限 ms" value="${cur > 0 ? cur : ""}" style="flex:1;height:30px;font-size:12px" />
+          <button class="btn btn-sm btn-primary" id="btn-apply-lat-filter" type="button">应用</button>
+        </div>
+      `;
+      body.querySelectorAll("[data-lat-preset]").forEach((pbtn) => {
+        pbtn.addEventListener("click", () => {
+          state.colFilters.maxLatency = Number(pbtn.dataset.latPreset) || 0;
+          state.page = 1;
+          renderFilterButtons();
+          renderColFilterBody("latency");
+          refreshAll(false);
+        });
+      });
+      const applyCustom = () => {
+        const val = Math.max(0, Number($("col-filter-lat-input")?.value || 0));
+        state.colFilters.maxLatency = Number.isFinite(val) ? Math.round(val) : 0;
+        state.page = 1;
+        renderFilterButtons();
+        renderColFilterBody("latency");
+        refreshAll(false);
+      };
+      $("btn-apply-lat-filter").addEventListener("click", applyCustom);
+      $("col-filter-lat-input").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") applyCustom();
+      });
+      return;
+    }
+
+    const opts = getColFilterOptions(col);
+    const needSearch = col === "exit" || col === "source" || opts.length > 8;
+    body.innerHTML = `
+      ${needSearch ? `<input class="input dt-filter-search" id="col-filter-search" type="search" placeholder="搜索选项…" />` : ""}
+      <div class="dt-filter-list" id="col-filter-list"></div>
+    `;
+    const listEl = $("col-filter-list");
+    const renderList = (kw = "") => {
+      const q = kw.trim().toLowerCase();
+      const selected = new Set(state.colFilters[col] || []);
+      const filtered = q
+        ? opts.filter((o) => `${o.label} ${o.value}`.toLowerCase().includes(q))
+        : opts;
+      listEl.innerHTML = filtered.length
+        ? filtered.map((o) => `
+            <label class="dt-menu-item dt-menu-check dt-filter-opt">
+              <span class="dt-filter-opt-left">
+                <input type="checkbox" data-cf-val="${esc(o.value)}" ${selected.has(o.value) ? "checked" : ""} />
+                ${o.dot ? `<span class="status-dot" style="background:${o.dot};margin-right:0"></span>` : ""}
+                <span style="overflow:hidden;text-overflow:ellipsis">${esc(o.label)}</span>
+              </span>
+              ${o.count != null ? `<span class="dt-filter-opt-cnt">${o.count}</span>` : ""}
+            </label>
+          `).join("")
+        : `<div class="muted-small" style="padding:10px 8px;text-align:center">无匹配项</div>`;
+    };
+    renderList("");
+    const searchEl = $("col-filter-search");
+    if (searchEl) {
+      searchEl.addEventListener("input", () => renderList(searchEl.value));
+      setTimeout(() => { searchEl.focus(); }, 20);
+    }
+    listEl.addEventListener("change", (e) => {
+      const cb = e.target.closest("[data-cf-val]");
+      if (!cb) return;
+      const val = cb.dataset.cfVal;
+      const set = new Set(state.colFilters[col] || []);
+      if (cb.checked) set.add(val);
+      else set.delete(val);
+      state.colFilters[col] = Array.from(set);
+      state.page = 1;
+      syncTopControlsFromColFilters();
+      if (clearBtn) clearBtn.hidden = getColFilterCount(col) === 0;
+      refreshAll(true);
+    });
+  }
+
+  function openColFilterMenu(btn, col) {
+    const menu = $("col-filter-menu");
+    if (!menu) return;
+    if (!menu.hidden && state.activeFilterCol === col) {
+      closeColFilterMenu();
+      return;
+    }
+    closeColVisMenu();
+    closeRowActionMenu();
+    state.activeFilterCol = col;
+    renderColFilterBody(col);
+    menu.hidden = false;
+    menu.style.visibility = "hidden";
+    menu.style.left = "0px";
+    menu.style.top = "0px";
+    const br = btn.getBoundingClientRect();
+    const mr = menu.getBoundingClientRect();
+    let left = br.left;
+    if (left + mr.width > window.innerWidth - 8) left = window.innerWidth - mr.width - 8;
+    if (left < 8) left = 8;
+    let top = br.bottom + 6;
+    if (top + mr.height > window.innerHeight - 8) {
+      top = Math.max(8, br.top - mr.height - 6);
+    }
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = `${Math.round(top)}px`;
+    menu.style.visibility = "visible";
+  }
+
+  function renderSortHeaders() {
+    const iconUnsorted = `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 6.2L8 3.7l2.5 2.5M5.5 9.8L8 12.3l2.5-2.5"/></svg>`;
+    const iconAsc = `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.5V3.5M4.5 7L8 3.5 11.5 7"/></svg>`;
+    const iconDesc = `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3.5v9M4.5 9L8 12.5 11.5 9"/></svg>`;
+    document.querySelectorAll(".dt-sort-btn[data-sort-col]").forEach((btn) => {
+      const col = btn.dataset.sortCol;
+      const active = state.sortCol === col;
+      btn.classList.toggle("is-sorted", active);
+      const ic = btn.querySelector(".dt-sort-icon");
+      if (ic) ic.innerHTML = active ? (state.sortDir === "asc" ? iconAsc : iconDesc) : iconUnsorted;
+    });
+  }
+
+  function renderColVisMenu() {
+    const box = $("col-vis-list");
+    if (!box) return;
+    box.innerHTML = TABLE_COLS.map((c) => {
+      const checked = isColVisible(c.key) ? "checked" : "";
+      return `<label class="dt-menu-item dt-menu-check"><input type="checkbox" data-col-vis="${esc(c.key)}" ${checked} /><span>${esc(c.label)}</span></label>`;
+    }).join("");
+  }
+
+  function closeColVisMenu() {
+    const m = $("col-vis-menu");
+    if (m) m.hidden = true;
+  }
+
+  function closeRowActionMenu() {
+    const m = $("row-action-menu");
+    if (m) m.hidden = true;
+    state.rowMenuProxyId = null;
+  }
+
+  function openRowActionMenu(btn, id) {
+    const menu = $("row-action-menu");
+    if (!menu) return;
+    if (!menu.hidden && state.rowMenuProxyId === id) {
+      closeRowActionMenu();
+      return;
+    }
+    state.rowMenuProxyId = id;
+    menu.hidden = false;
+    menu.style.visibility = "hidden";
+    menu.style.left = "0px";
+    menu.style.top = "0px";
+    const br = btn.getBoundingClientRect();
+    const mr = menu.getBoundingClientRect();
+    let left = br.right - mr.width;
+    if (left < 8) left = 8;
+    if (left + mr.width > window.innerWidth - 8) left = window.innerWidth - mr.width - 8;
+    let top = br.bottom + 4;
+    if (top + mr.height > window.innerHeight - 8) {
+      top = Math.max(8, br.top - mr.height - 4);
+    }
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = `${Math.round(top)}px`;
+    menu.style.visibility = "visible";
   }
 
   function initColumnResizers() {
@@ -105,26 +517,37 @@
       if (th.querySelector(".col-resizer")) return;
       const handle = document.createElement("div");
       handle.className = "col-resizer";
-      handle.title = "拖动调整列宽（双击恢复默认宽度）";
+      handle.title = "拖动调整列宽（双击恢复自动适配）";
       th.appendChild(handle);
 
       handle.addEventListener("dblclick", (e) => {
         e.stopPropagation();
-        widths = { ...DEFAULT_COL_WIDTHS };
-        applyColWidths(widths);
-        saveColWidths(widths);
-        toast("列宽已恢复默认");
+        widths = null;
+        clearColWidths();
+        applyColWidths(null);
+        toast("已恢复自动适配列宽");
       });
 
       handle.addEventListener("mousedown", (e) => {
         e.preventDefault();
         e.stopPropagation();
+        // Always sync from storage so reset button clears any cached drag state
+        widths = loadColWidths();
+        // First manual drag snapshots actual rendered widths so nothing jumps or bounces
+        if (!widths) {
+          widths = {};
+          table.querySelectorAll("thead th[data-col]").forEach((t) => {
+            const k = t.dataset.col;
+            widths[k] = k === "check" ? 40 : Math.max(56, Math.round(t.getBoundingClientRect().width));
+          });
+          applyColWidths(widths);
+        }
         const startX = e.clientX;
         const startW = th.getBoundingClientRect().width;
         handle.classList.add("is-dragging");
 
         const onMove = (ev) => {
-          const nextW = Math.max(48, Math.round(startW + (ev.clientX - startX)));
+          const nextW = Math.max(56, Math.round(startW + (ev.clientX - startX)));
           widths[key] = nextW;
           applyColWidths(widths);
         };
@@ -210,33 +633,77 @@
       ...opts,
     });
     const data = await res.json().catch(() => ({}));
+    if (res.status === 401 && data.auth_required) {
+      const ov = $("login-overlay");
+      if (ov) ov.hidden = false;
+      const err = new Error("需要登录");
+      err.authRequired = true;
+      throw err;
+    }
     if (!res.ok && !data.error && !data.message) {
       throw new Error(`HTTP ${res.status}`);
     }
     return data;
   }
 
+  const TAB_META = {
+    pool: { title: "代理池", sub: "公开代理采集、双重校验、订阅节点汇总与多端口出口绑定。" },
+    gateways: { title: "出口网关", sub: "热生效多端口 HTTP/HTTPS 与 SOCKS5 自适应转发，支持主备故障转移与三种地址复制。" },
+    subscriptions: { title: "订阅管理", sub: "支持 Clash YAML、Base64、多协议 URI 批量导入与定时自动维护。" },
+    sources: { title: "来源管理", sub: "统一管理 sources.toml 中的公开采集源开关、协议分类与历史统计。" },
+    logs: { title: "实时日志", sub: "查看后台双队列调度、探测、订阅更新与网关运行的实时输出。" },
+    fetchproxy: { title: "拉取前置代理", sub: "仅用于拉取公开代理来源与外部订阅链接，不影响全局网络、节点探测或出口网关。" },
+    settings: { title: "通知与安全", sub: "配置 Webhook / Telegram 异常告警推送，以及可选的面板登录密码与出口代理鉴权。" },
+  };
+
+  function openDetailDrawer() {
+    const dr = $("detail-drawer");
+    const bd = $("detail-drawer-backdrop");
+    if (dr) dr.hidden = false;
+    if (bd) bd.hidden = false;
+  }
+
+  function closeDetailDrawer() {
+    const dr = $("detail-drawer");
+    const bd = $("detail-drawer-backdrop");
+    if (dr) dr.hidden = true;
+    if (bd) bd.hidden = true;
+  }
+
   function applyTheme(theme) {
     document.documentElement.dataset.theme = theme;
-    $("btn-theme").textContent = theme === "dark" ? "浅色模式" : "深色模式";
+    const tb = $("btn-theme");
+    if (tb) tb.textContent = theme === "dark" ? "浅色" : "深色";
     localStorage.setItem("rpp_theme", theme);
   }
 
   function switchTab(tab) {
+    if (!TAB_META[tab]) tab = "pool";
     state.tab = tab;
-    document.querySelectorAll(".nav-tab").forEach((btn) => {
+    document.querySelectorAll(".nav-tab, .nav-item[data-tab]").forEach((btn) => {
       btn.classList.toggle("is-active", btn.dataset.tab === tab);
     });
-    $("view-pool").hidden = tab !== "pool";
-    $("view-gateways").hidden = tab !== "gateways";
-    $("view-subscriptions").hidden = tab !== "subscriptions";
+    for (const key of ["pool", "gateways", "subscriptions", "sources", "logs", "fetchproxy", "settings"]) {
+      const view = $(`view-${key}`);
+      if (view) view.hidden = tab !== key;
+    }
+    const meta = TAB_META[tab];
+    if ($("page-title")) $("page-title").textContent = meta.title;
+    if ($("page-subtitle")) $("page-subtitle").textContent = meta.sub;
+    if (tab !== "pool") closeDetailDrawer();
     if (tab === "gateways") refreshGateways();
     if (tab === "subscriptions") refreshSubscriptions();
+    if (tab === "fetchproxy") refreshFetchProxy();
+    if (tab === "settings") refreshSettings();
+    if (tab === "logs") {
+      const lb = $("log-box");
+      if (lb && $("log-autoscroll")?.checked) lb.scrollTop = lb.scrollHeight;
+    }
   }
 
   function fmtStatusBadge(s) {
     const map = { valid: "可用", pending: "待验证", expired: "已过期", failed: "已失效" };
-    return `<span class="badge badge-${esc(s)}">${map[s] || esc(s)}</span>`;
+    return `<span class="badge badge-${esc(s)}"><span class="status-dot"></span>${map[s] || esc(s)}</span>`;
   }
 
   function fmtAnon(a) {
@@ -294,16 +761,16 @@
     return ({ all: "公开+订阅", public: "仅公开池", subscription: "仅订阅" })[o] || o;
   }
 
-  function getFilterParams() {
+  function getFilterParams(forExport = false) {
     const p = new URLSearchParams();
     const q = $("filter-q").value.trim();
     const origin = $("filter-origin").value;
-    const proto = $("filter-protocol").value;
-    const status = $("filter-status").value;
-    const anon = $("filter-anonymity").value;
-    const res = $("filter-residential").value;
-    const src = $("filter-source").value;
-    const country = $("filter-country").value;
+    const proto = (state.colFilters.proto || []).join(",") || $("filter-protocol").value;
+    const status = (state.colFilters.status || []).join(",") || $("filter-status").value;
+    const anon = (state.colFilters.anon || []).join(",") || $("filter-anonymity").value;
+    const res = (state.colFilters.res || []).join(",") || $("filter-residential").value;
+    const src = (state.colFilters.source || []).join(",") || $("filter-source").value;
+    const country = (state.colFilters.exit || []).join(",") || $("filter-country").value;
     if (q) p.set("q", q);
     if (origin) p.set("origin", origin);
     if (proto) p.set("protocol", proto);
@@ -312,7 +779,13 @@
     if (res) p.set("residential", res);
     if (src) p.set("source", src);
     if (country) p.set("country", country);
-    p.set("limit", "300");
+    if (state.colFilters.maxLatency > 0) p.set("max_latency", String(state.colFilters.maxLatency));
+    const sortParam = state.sortCol ? `${state.sortCol}_${state.sortDir}` : "latency_asc";
+    p.set("sort", sortParam);
+    if (!forExport) {
+      p.set("limit", String(state.pageSize));
+      p.set("offset", String(Math.max(0, (state.page - 1) * state.pageSize)));
+    }
     return p;
   }
 
@@ -346,6 +819,7 @@
 
   function renderState(data) {
     const s = data.stats || {};
+    state.lastStats = s;
     $("kpi-valid").textContent = s.valid ?? 0;
     $("kpi-residential").textContent = s.residential ?? 0;
     $("kpi-pending").textContent = s.pending ?? 0;
@@ -355,6 +829,18 @@
 
     $("tab-badge-gw").textContent = `${data.gateways_running ?? 0}/${data.gateways_total ?? 0}`;
     $("tab-badge-sub").textContent = data.subscriptions_count ?? 0;
+    if ($("nav-badge-pool")) $("nav-badge-pool").textContent = s.valid ?? 0;
+    if ($("nav-badge-sources")) $("nav-badge-sources").textContent = data.sources_collectible ?? 0;
+    if ($("pool-inline-badge")) {
+      const latTxt = s.avg_latency_ms != null ? ` · 平均 ${s.avg_latency_ms}ms` : "";
+      $("pool-inline-badge").textContent = `● 可用 ${s.valid ?? 0} / 总计 ${s.total ?? 0} · 住宅/ISP ${s.residential ?? 0}${latTxt}`;
+    }
+    if ($("sidebar-status-dot")) {
+      $("sidebar-status-dot").classList.toggle("on", (data.gateways_running ?? 0) > 0);
+    }
+    if ($("sidebar-status-text")) {
+      $("sidebar-status-text").textContent = `网关运行中 · ${data.gateways_running ?? 0}/${data.gateways_total ?? 0} 端口`;
+    }
     const fpBtn = $("btn-fetch-proxy");
     if (fpBtn && data.fetch_proxy) {
       const fpActive = data.fetch_proxy.mode && data.fetch_proxy.mode !== "direct";
@@ -464,6 +950,7 @@
   }
 
   function renderSources(payload) {
+    state.sourcesPayload = payload;
     const sources = payload.sources || [];
     const subs = payload.subscriptions || [];
     const chips = payload.chips || { origins: {}, protocols: [] };
@@ -480,27 +967,28 @@
       notice.textContent = `已启用 ${collectible} 个可采集来源${skipped > 0 ? `，另跳过 ${skipped} 个未启用或待完善来源` : ""}。`;
     }
 
-    const curSrc = $("filter-source").value;
-    const curProto = $("filter-protocol").value;
+    const curSrcList = state.colFilters.source || [];
+    const curProtoList = state.colFilters.proto || [];
     const curOrigin = $("filter-origin").value;
-    const curStatus = $("filter-status").value;
-    const curRes = $("filter-residential").value;
-    const curCountry = $("filter-country").value;
+    const curStatusList = state.colFilters.status || [];
+    const curResList = state.colFilters.res || [];
+    const curCountryList = state.colFilters.exit || [];
+    const curCountry = curCountryList.length === 1 ? curCountryList[0] : $("filter-country").value;
 
     // 1. Render top dynamic category chips (All / Public Pool / ONE button per subscription / Quick toggles)
     const pubTotal = (chips.origins?.public?.total) || 0;
     const subTotal = (chips.origins?.subscription?.total) || 0;
     const allTotal = pubTotal + subTotal;
     const srcButtons = [];
-    srcButtons.push(`<button class="chip-btn ${(!curOrigin && !curSrc) ? "is-active" : ""}" data-chip-origin="" data-chip-source="" type="button">全部 <span class="chip-count">${allTotal}</span></button>`);
-    srcButtons.push(`<button class="chip-btn ${(curOrigin === "public" && !curSrc) ? "is-active" : ""}" data-chip-origin="public" data-chip-source="" type="button">公开池 <span class="chip-count">${pubTotal}</span></button>`);
+    srcButtons.push(`<button class="chip-btn ${(!curOrigin && curSrcList.length === 0) ? "is-active" : ""}" data-chip-origin="" data-chip-source="" type="button">全部 <span class="chip-count">${allTotal}</span></button>`);
+    srcButtons.push(`<button class="chip-btn ${(curOrigin === "public" && curSrcList.length === 0) ? "is-active" : ""}" data-chip-origin="public" data-chip-source="" type="button">公开池 <span class="chip-count">${pubTotal}</span></button>`);
     for (const sb of subs) {
-      const active = curSrc === sb.source_id ? "is-active" : "";
+      const active = curSrcList.includes(sb.source_id) ? "is-active" : "";
       srcButtons.push(`<button class="chip-btn is-sub ${active}" data-chip-origin="subscription" data-chip-source="${esc(sb.source_id)}" type="button" title="订阅：${esc(sb.name)}">${esc(sb.name)} <span class="chip-count">${sb.db_total ?? 0}</span></button>`);
     }
     srcButtons.push(`<span class="chip-sep"></span>`);
-    srcButtons.push(`<button class="chip-btn is-ok-toggle ${curStatus === "valid" ? "is-active" : ""}" data-chip-toggle="valid" type="button">仅可用</button>`);
-    srcButtons.push(`<button class="chip-btn is-ok-toggle ${curRes === "residential_any" ? "is-active" : ""}" data-chip-toggle="residential" type="button">住宅/ISP</button>`);
+    srcButtons.push(`<button class="chip-btn is-ok-toggle ${curStatusList.includes("valid") ? "is-active" : ""}" data-chip-toggle="valid" type="button">仅可用</button>`);
+    srcButtons.push(`<button class="chip-btn is-ok-toggle ${curResList.includes("residential_any") ? "is-active" : ""}" data-chip-toggle="residential" type="button">住宅/ISP</button>`);
     $("chip-bar-sources").innerHTML = srcButtons.join("");
 
     // 2. Render dynamic protocol chips (HTTP / HTTPS / SOCKS5 / SOCKS4 / VMESS / VLESS / TROJAN / HYSTERIA2...)
@@ -510,9 +998,9 @@
       const ib = protoOrder.indexOf(b.protocol);
       return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
     });
-    const protoButtons = [`<button class="chip-btn ${!curProto ? "is-active" : ""}" data-chip-proto="" type="button">全部协议</button>`];
+    const protoButtons = [`<button class="chip-btn ${curProtoList.length === 0 ? "is-active" : ""}" data-chip-proto="" type="button">全部协议</button>`];
     for (const pi of pItems) {
-      const active = curProto === pi.protocol ? "is-active" : "";
+      const active = curProtoList.includes(pi.protocol) ? "is-active" : "";
       protoButtons.push(`<button class="chip-btn ${active}" data-chip-proto="${esc(pi.protocol)}" type="button">${esc(pi.protocol.toUpperCase())} <span class="chip-count">${pi.total}</span></button>`);
     }
     $("chip-bar-protocols").innerHTML = protoButtons.join("");
@@ -529,14 +1017,16 @@
       if (curCountry) cSel.value = curCountry;
     }
     if (cBar) {
-      const cButtons = [`<button class="chip-btn ${!curCountry ? "is-active" : ""}" data-chip-country="" type="button">全部地区</button>`];
+      const cButtons = [`<button class="chip-btn ${curCountryList.length === 0 ? "is-active" : ""}" data-chip-country="" type="button">全部地区</button>`];
       for (const c of cItems) {
-        const active = curCountry === c.cc ? "is-active" : "";
+        const active = curCountryList.includes(c.cc) ? "is-active" : "";
         const label = fmtCountryLabel(c.cc, c.cn);
         cButtons.push(`<button class="chip-btn ${active}" data-chip-country="${esc(c.cc)}" type="button" title="${esc(label)} (${esc(c.cc)}) · 可用 ${c.valid ?? 0} / 总计 ${c.total ?? 0}">${esc(label)} <span class="chip-count">${esc(c.cc)}</span> <span class="chip-count">${c.total ?? 0}</span></button>`);
       }
       cBar.innerHTML = cButtons.join("");
     }
+    const curSrc = curSrcList.length === 1 ? curSrcList[0] : "";
+    const curProto = curProtoList.length === 1 ? curProtoList[0] : "";
 
     // 3. Render left source cards with clickable HTTP / HTTPS / SOCKS5 / SOCKS4 mini pills
     const list = $("sources-list");
@@ -592,11 +1082,59 @@
     }
   }
 
+  function updateSelectionUi() {
+    const items = state.currentItems || [];
+    const total = state.totalItems || 0;
+    const checkedCount = state.checkedIds.size;
+    const checkAll = $("check-all");
+    if (checkAll) {
+      const onPageChecked = items.filter((r) => state.checkedIds.has(Number(r.id))).length;
+      checkAll.checked = items.length > 0 && onPageChecked === items.length;
+      checkAll.indeterminate = onPageChecked > 0 && onPageChecked < items.length;
+    }
+    const selSum = $("dt-sel-summary");
+    if (selSum) selSum.textContent = `已选 ${checkedCount} / 共 ${total} 条`;
+    const clearBtn = $("btn-clear-selection");
+    if (clearBtn) clearBtn.hidden = checkedCount === 0;
+    updateCopySelectedBtn();
+  }
+
+  function renderPagination() {
+    const total = state.totalItems || 0;
+    const totalPages = Math.max(1, Math.ceil(total / state.pageSize));
+    const pageInfo = $("dt-page-info");
+    if (pageInfo) pageInfo.textContent = `第 ${state.page} / ${totalPages} 页`;
+    const ps = $("dt-page-size");
+    if (ps && ps.value !== String(state.pageSize)) ps.value = String(state.pageSize);
+    const btnFirst = $("btn-page-first");
+    const btnPrev = $("btn-page-prev");
+    const btnNext = $("btn-page-next");
+    const btnLast = $("btn-page-last");
+    if (btnFirst) btnFirst.disabled = state.page <= 1;
+    if (btnPrev) btnPrev.disabled = state.page <= 1;
+    if (btnNext) btnNext.disabled = state.page >= totalPages;
+    if (btnLast) btnLast.disabled = state.page >= totalPages;
+  }
+
   function renderProxies(payload) {
     const items = payload.items || [];
-    const total = payload.total || 0;
+    const total = payload.total ?? state.totalItems ?? 0;
+    const totalPages = Math.max(1, Math.ceil(total / state.pageSize));
+    if (total > 0 && state.page > totalPages) {
+      state.page = totalPages;
+      refreshAll(false);
+      return;
+    }
     state.currentItems = items;
-    $("table-count").textContent = `显示 ${items.length} / ${total} 条`;
+    state.totalItems = total;
+    const startIdx = total > 0 ? (state.page - 1) * state.pageSize + 1 : 0;
+    const endIdx = total > 0 ? (state.page - 1) * state.pageSize + items.length : 0;
+    $("table-count").textContent = total > 0
+      ? `第 ${startIdx}–${endIdx} / 共 ${total} 条`
+      : `显示 0 / 0 条`;
+
+    renderSortHeaders();
+    renderPagination();
 
     const tbody = $("proxy-tbody");
     const empty = $("table-empty");
@@ -605,6 +1143,7 @@
     if (items.length === 0) {
       tbody.innerHTML = "";
       empty.style.display = "flex";
+      updateSelectionUi();
       if (state.isRunning) {
         spinner.hidden = false;
         $("empty-title").textContent = "正在处理…";
@@ -614,34 +1153,56 @@
         $("empty-title").textContent = total === 0 ? "暂无代理数据" : "没有匹配的代理";
         $("empty-desc").textContent = total === 0
           ? "点击上方「运行自动流水线」开始从已启用来源采集并验证代理，或在「订阅管理」导入节点。"
-          : "请尝试放宽筛选条件或点击「重置筛选」。";
+          : "请尝试放宽筛选条件或点击「清除筛选」。";
       }
       return;
     }
 
+    const hid = (k) => (isColVisible(k) ? "" : "col-hidden");
+    const moreIcon = `<svg viewBox="0 0 20 20" width="15" height="15" fill="currentColor" aria-hidden="true"><circle cx="4.5" cy="10" r="1.5"/><circle cx="10" cy="10" r="1.5"/><circle cx="15.5" cy="10" r="1.5"/></svg>`;
+
     empty.style.display = "none";
     tbody.innerHTML = items.map((r) => {
-      const checked = state.checkedIds.has(r.id) ? "checked" : "";
-      const selected = state.selectedId === r.id ? "is-selected" : "";
-      const loc = [r.country_code, r.city].filter(Boolean).join(" · ");
-      const exitStr = [loc, r.exit_ip].filter(Boolean).join(" / ") || "—";
-      const addr = r.node_name ? `${r.node_name} (${r.host}:${r.port})` : `${r.host}:${r.port}`;
-      const isTesting = state.testingIds.has(r.id);
+      const rid = Number(r.id);
+      const isChecked = state.checkedIds.has(rid);
+      const checked = isChecked ? "checked" : "";
+      const trCls = [
+        isChecked ? "is-checked" : "",
+        state.selectedId === rid ? "is-selected" : "",
+      ].filter(Boolean).join(" ");
+      const hostPort = `${r.host}:${r.port}`;
+      const addrTitle = r.node_name ? `${r.node_name} (${hostPort})` : hostPort;
+      const addrHtml = r.node_name
+        ? `<div class="cell-stack"><div class="cell-primary is-node" title="${esc(addrTitle)}">${esc(r.node_name)}</div><div class="cell-sub mono" title="${esc(hostPort)}">${esc(hostPort)}</div></div>`
+        : `<div class="cell-stack"><div class="cell-primary is-node mono" title="${esc(hostPort)}">${esc(hostPort)}</div></div>`;
+      const locParts = [];
+      if (r.country_code) locParts.push(`${fmtCountryLabel(r.country_code, r.country_name)} (${r.country_code})`);
+      if (r.city) locParts.push(r.city);
+      const locLine = locParts.join(" · ");
+      const ispShort = r.isp || r.asn || "";
+      const exitSub = [r.exit_ip, ispShort].filter(Boolean).join(" · ");
+      const exitTitle = [locLine, r.exit_ip, ispShort].filter(Boolean).join(" / ") || "—";
+      const exitHtml = (locLine || exitSub)
+        ? `<div class="cell-stack"><div class="cell-primary" style="font-weight:500" title="${esc(exitTitle)}">${esc(locLine || r.exit_ip || "—")}</div>${locLine && exitSub ? `<div class="cell-sub mono" title="${esc(exitSub)}">${esc(exitSub)}</div>` : (ispShort ? `<div class="cell-sub" title="${esc(ispShort)}">${esc(ispShort)}</div>` : "")}</div>`
+        : `<span class="muted-small">—</span>`;
+      const isTesting = state.testingIds.has(rid);
       return `
-        <tr data-id="${r.id}" class="${selected}">
-          <td class="col-check"><input type="checkbox" class="row-check" data-id="${r.id}" ${checked} /></td>
-          <td class="mono" title="${esc(addr)}">${esc(addr)}</td>
-          <td><span class="badge badge-proto">${esc(r.protocol)}</span></td>
-          <td>${fmtStatusBadge(r.status)}</td>
-          <td>${fmtLatency(r.latency_ms)}</td>
-          <td>${esc(fmtAnon(r.anonymity))}</td>
-          <td>${fmtResType(r.residential_type)}</td>
-          <td class="mono" title="${esc(exitStr)}">${esc(exitStr)}</td>
-          <td class="muted-small" title="${esc(r.source_id)}">${esc(r.source_id)}</td>
-          <td><div style="display:flex;gap:4px"><button class="row-test-btn" data-test-id="${r.id}" type="button" ${isTesting ? "disabled" : ""}>${isTesting ? "测速中" : "测试"}</button><button class="row-copy-btn" data-copy-id="${r.id}" type="button" title="复制连接地址">复制</button></div></td>
+        <tr data-id="${rid}" class="${trCls}">
+          <td class="col-check" data-col="check"><input type="checkbox" class="row-check dt-checkbox" data-id="${rid}" ${checked} aria-label="选择 ${esc(hostPort)}" /></td>
+          <td data-col="addr">${addrHtml}</td>
+          <td data-col="proto" class="${hid("proto")}"><span class="badge badge-proto">${esc(r.protocol)}</span></td>
+          <td data-col="status" class="${hid("status")}">${fmtStatusBadge(r.status)}</td>
+          <td data-col="latency" class="${hid("latency")}">${fmtLatency(r.latency_ms)}</td>
+          <td data-col="anon" class="${hid("anon")}">${esc(fmtAnon(r.anonymity))}</td>
+          <td data-col="res" class="${hid("res")}">${fmtResType(r.residential_type)}</td>
+          <td data-col="exit" class="${hid("exit")}">${exitHtml}</td>
+          <td data-col="source" class="muted-small ${hid("source")}" title="${esc(r.source_id)}">${esc(r.source_id)}</td>
+          <td data-col="actions" class="${hid("actions")}"><div class="col-actions"><button class="row-test-btn" data-test-id="${rid}" type="button" ${isTesting ? "disabled" : ""}>${isTesting ? "测速中" : "测试"}</button><button class="row-copy-btn" data-copy-id="${rid}" type="button" title="复制连接地址">复制</button><button class="row-more-btn" data-more-id="${rid}" type="button" title="更多操作">${moreIcon}</button></div></td>
         </tr>
       `;
     }).join("");
+    updateSelectionUi();
+    applyColWidths(loadColWidths());
   }
 
   function renderGateways(payload) {
@@ -666,8 +1227,11 @@
         const epAddr = `${ep.host}:${g.listen_port}`;
         const hUrl = `http://${epAddr}`;
         const sUrl = `socks5://${epAddr}`;
+        const epTip = ep.key === "container"
+          ? "同处 proxy_internal 网络的业务容器推荐用容器名，重建容器不受 IP 变动影响"
+          : (ep.key === "internal" ? "Docker 内网 bridge 地址（容器名更稳）" : "局域网设备 / macvlan 容器直连地址");
         return `
-          <div class="gw-ep-row">
+          <div class="gw-ep-row" title="${esc(epTip)}">
             <span class="gw-ep-tag gw-ep-${esc(ep.key)}">${esc(ep.label)}</span>
             <span class="mono gw-ep-addr" title="${esc(epAddr)}">${esc(epAddr)}</span>
             <div class="gw-copy-group">
@@ -682,6 +1246,14 @@
         : null;
       const pinnedLabel = g.pinned_proxy_id
         ? `锁定:${pinnedObj ? (pinnedObj.node_name || `${pinnedObj.host}:${pinnedObj.port}`) : `ID ${g.pinned_proxy_id}`}`
+        : "";
+      const fallbackTagHtml = (g.mode === "pinned" && g.pinned_fallback)
+        ? (g.using_fallback
+            ? `<span class="gw-tag gw-tag-fallback-active">当前备援中</span>`
+            : `<span class="gw-tag gw-tag-fallback">主备自动备援</span>`)
+        : "";
+      const authTagHtml = (payload.proxy_auth && payload.proxy_auth.enabled)
+        ? `<span class="gw-tag gw-tag-fallback">需鉴权</span>`
         : "";
       const tags = [
         fmtMode(g.mode),
@@ -712,7 +1284,7 @@
 
           <div class="gw-port-box gw-ep-box">${epRowsHtml}</div>
 
-          <div class="gw-tags">${tags.map((t) => `<span class="gw-tag">${esc(t)}</span>`).join("")}</div>
+          <div class="gw-tags">${tags.map((t) => `<span class="gw-tag">${esc(t)}</span>`).join("")}${fallbackTagHtml}${authTagHtml}</div>
 
           <div class="gw-stats">
             <div class="gw-stat-cell"><div class="gw-stat-k">请求数</div><div class="gw-stat-v">${g.total_requests ?? 0}</div></div>
@@ -1135,6 +1707,7 @@
     $("gw-maxlat").value = existing ? existing.max_latency_ms : 0;
     $("gw-retries").value = existing ? existing.max_retries : 3;
     $("gw-pinned").value = existing && existing.pinned_proxy_id ? existing.pinned_proxy_id : "";
+    if ($("gw-pin-fallback")) $("gw-pin-fallback").checked = existing ? Boolean(existing.pinned_fallback) : true;
     $("gw-rotmin").value = existing ? (existing.rotate_interval_minutes || 0) : 0;
     $("gw-source").value = existing ? existing.source_filter : "";
     if ($("gw-pin-search")) $("gw-pin-search").value = "";
@@ -1201,6 +1774,7 @@
     $("fp-custom-url").value = d.custom_url || "";
     $("fp-apply-sources").checked = Boolean(d.apply_to_sources);
     $("fp-apply-subs").checked = Boolean(d.apply_to_subscriptions);
+    if ($("fp-auto-fallback")) $("fp-auto-fallback").checked = d.auto_fallback !== false;
 
     const subs = state.fpData.subscriptions || [];
     const allNodes = state.fpData.nodes || [];
@@ -1265,22 +1839,252 @@
       : `<span class="muted-small">该订阅下暂无已桥接节点</span>`;
   }
 
-  async function openFpModal() {
+  async function refreshFetchProxy() {
     try {
       const res = await api("/api/fetch-proxy");
       state.fpData = { subscriptions: res.subscriptions || [], nodes: res.nodes || [] };
       state.fpDraft = { ...(res.config || state.fpDraft) };
       $("fp-test-banner").hidden = true;
       renderFpModal();
-      $("fp-modal").hidden = false;
     } catch (e) {
-      toast(`加载前置代理设置失败: ${e.message}`);
+      if (!e.authRequired) toast(`加载前置代理设置失败: ${e.message}`);
+    }
+  }
+
+  function renderSettings(res) {
+    const n = res.notify || {};
+    const a = res.auth || {};
+    $("notify-enabled").checked = Boolean(n.enabled);
+    $("notify-webhook").value = "";
+    $("notify-webhook").placeholder = n.has_webhook_url ? `已配置：${n.webhook_url_masked}（留空表示保留）` : "https://open.feishu.cn/open-apis/bot/v2/hook/...";
+    $("notify-webhook-hint").textContent = n.has_webhook_url ? `当前已保存：${n.webhook_url_masked}` : "未配置";
+    $("btn-clear-webhook").hidden = !n.has_webhook_url;
+    $("notify-tg-token").value = "";
+    $("notify-tg-hint").textContent = n.has_tg_token ? "已配置 Bot Token（出于安全不回显）" : "未配置";
+    $("btn-clear-tg").hidden = !n.has_tg_token;
+    $("notify-tg-chat").value = n.tg_chat_id || "";
+    $("notify-threshold").value = n.fail_threshold ?? 3;
+    $("notify-cooldown").value = n.cooldown_minutes ?? 15;
+
+    const pBadge = $("auth-panel-status");
+    pBadge.textContent = a.panel_auth_enabled ? "已启用" : "未启用";
+    pBadge.className = `badge ${a.panel_auth_enabled ? "badge-valid" : "badge-pending"}`;
+    $("auth-panel-pwd").value = "";
+    $("btn-clear-panel-pwd").hidden = !a.panel_auth_enabled;
+    if ($("btn-logout")) $("btn-logout").hidden = !a.panel_auth_enabled;
+
+    const xBadge = $("auth-proxy-status");
+    xBadge.textContent = a.proxy_auth_enabled ? `已启用 (${a.proxy_username})` : "未启用";
+    xBadge.className = `badge ${a.proxy_auth_enabled ? "badge-valid" : "badge-pending"}`;
+    $("auth-proxy-user").value = a.proxy_username || "";
+    $("auth-proxy-pwd").value = "";
+    $("btn-clear-proxy-auth").hidden = !a.proxy_auth_enabled;
+  }
+
+  async function refreshSettings() {
+    try {
+      const res = await api("/api/settings");
+      $("notify-test-banner").hidden = true;
+      renderSettings(res);
+    } catch (e) {
+      if (!e.authRequired) toast(`加载设置失败: ${e.message}`);
     }
   }
 
   function bindEvents() {
-    document.querySelectorAll(".nav-tab").forEach((btn) => {
+    document.querySelectorAll(".nav-tab, .nav-item[data-tab]").forEach((btn) => {
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    });
+
+    const sb = $("sidebar");
+    if (sb && localStorage.getItem("rpp_sidebar_collapsed") === "1") {
+      sb.classList.add("is-collapsed");
+    }
+    if ($("btn-toggle-sidebar") && sb) {
+      $("btn-toggle-sidebar").addEventListener("click", () => {
+        const collapsed = sb.classList.toggle("is-collapsed");
+        localStorage.setItem("rpp_sidebar_collapsed", collapsed ? "1" : "0");
+      });
+    }
+    const triggerQuickSearch = () => {
+      switchTab("pool");
+      const qEl = $("filter-q");
+      if (qEl) {
+        qEl.focus();
+        qEl.select();
+      }
+    };
+    if ($("btn-quick-search")) $("btn-quick-search").addEventListener("click", triggerQuickSearch);
+    if ($("btn-sidebar-logs")) $("btn-sidebar-logs").addEventListener("click", () => switchTab("logs"));
+    document.querySelectorAll("[data-open-toml]").forEach((btn) => {
+      btn.addEventListener("click", () => { if ($("btn-edit-toml")) $("btn-edit-toml").click(); });
+    });
+    if ($("btn-close-detail")) $("btn-close-detail").addEventListener("click", closeDetailDrawer);
+    if ($("detail-drawer-backdrop")) $("detail-drawer-backdrop").addEventListener("click", closeDetailDrawer);
+    document.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        triggerQuickSearch();
+      } else if (e.key === "Escape") {
+        closeColVisMenu();
+        closeColFilterMenu();
+        closeRowActionMenu();
+        closeDetailDrawer();
+        for (const mid of ["export-modal", "gw-modal", "iplogs-modal", "toml-modal"]) {
+          const m = $(mid);
+          if (m && !m.hidden) m.hidden = true;
+        }
+      }
+    });
+
+    document.addEventListener("click", (e) => {
+      if (!e.target.closest(".dt-col-vis-wrap")) closeColVisMenu();
+      if (!e.target.closest("#col-filter-menu") && !e.target.closest("[data-filter-col]")) closeColFilterMenu();
+      if (!e.target.closest("#row-action-menu") && !e.target.closest("[data-more-id]")) closeRowActionMenu();
+    });
+
+    window.addEventListener("resize", () => {
+      closeRowActionMenu();
+      closeColFilterMenu();
+    });
+
+    const tableScrollEl = $("table-scroll");
+    if (tableScrollEl) {
+      tableScrollEl.addEventListener("scroll", () => {
+        closeRowActionMenu();
+        closeColFilterMenu();
+      });
+    }
+
+    // Column header funnel filters
+    renderFilterButtons();
+    document.querySelectorAll(".dt-filter-btn[data-filter-col]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openColFilterMenu(btn, btn.dataset.filterCol);
+      });
+    });
+    $("btn-col-filter-clear").addEventListener("click", () => {
+      const col = state.activeFilterCol;
+      if (!col) return;
+      if (col === "addr") $("filter-q").value = "";
+      else if (col === "latency") state.colFilters.maxLatency = 0;
+      else state.colFilters[col] = [];
+      state.page = 1;
+      syncTopControlsFromColFilters();
+      renderColFilterBody(col);
+      refreshAll(true);
+    });
+
+    // Column visibility popover
+    renderColVisMenu();
+    renderSortHeaders();
+    $("btn-col-vis").addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeRowActionMenu();
+      closeColFilterMenu();
+      const m = $("col-vis-menu");
+      if (m) m.hidden = !m.hidden;
+    });
+    $("col-vis-list").addEventListener("change", (e) => {
+      const cb = e.target.closest("[data-col-vis]");
+      if (!cb) return;
+      const key = cb.dataset.colVis;
+      state.colVis[key] = cb.checked;
+      saveColVis(state.colVis);
+      applyColWidths(loadColWidths());
+    });
+    $("btn-reset-cols").addEventListener("click", () => {
+      TABLE_COLS.forEach((c) => { state.colVis[c.key] = true; });
+      saveColVis(state.colVis);
+      clearColWidths();
+      renderColVisMenu();
+      applyColWidths(null);
+      closeColVisMenu();
+      toast("已恢复默认显示列与自动列宽");
+    });
+
+    // Sortable table headers
+    document.querySelectorAll(".dt-sort-btn[data-sort-col]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const col = btn.dataset.sortCol;
+        if (state.sortCol !== col) {
+          state.sortCol = col;
+          state.sortDir = "asc";
+        } else if (state.sortDir === "asc") {
+          state.sortDir = "desc";
+        } else {
+          state.sortCol = "";
+          state.sortDir = "asc";
+        }
+        state.page = 1;
+        renderSortHeaders();
+        refreshAll(false);
+      });
+    });
+
+    // Pagination footer
+    $("btn-clear-selection").addEventListener("click", () => {
+      state.checkedIds.clear();
+      document.querySelectorAll("#proxy-tbody .row-check").forEach((cb) => { cb.checked = false; });
+      document.querySelectorAll("#proxy-tbody tr.is-checked").forEach((tr) => tr.classList.remove("is-checked"));
+      updateSelectionUi();
+    });
+    $("dt-page-size").addEventListener("change", (e) => {
+      const n = Number(e.target.value) || 50;
+      state.pageSize = [20, 50, 100, 200].includes(n) ? n : 50;
+      localStorage.setItem(PAGE_SIZE_KEY, String(state.pageSize));
+      state.page = 1;
+      refreshAll(false);
+    });
+    $("btn-page-first").addEventListener("click", () => {
+      if (state.page > 1) { state.page = 1; refreshAll(false); }
+    });
+    $("btn-page-prev").addEventListener("click", () => {
+      if (state.page > 1) { state.page -= 1; refreshAll(false); }
+    });
+    $("btn-page-next").addEventListener("click", () => {
+      const totalPages = Math.max(1, Math.ceil((state.totalItems || 0) / state.pageSize));
+      if (state.page < totalPages) { state.page += 1; refreshAll(false); }
+    });
+    $("btn-page-last").addEventListener("click", () => {
+      const totalPages = Math.max(1, Math.ceil((state.totalItems || 0) / state.pageSize));
+      if (state.page < totalPages) { state.page = totalPages; refreshAll(false); }
+    });
+
+    // Floating row action menu
+    $("row-action-menu").addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-row-act]");
+      if (!btn) return;
+      const act = btn.dataset.rowAct;
+      const id = Number(state.rowMenuProxyId);
+      closeRowActionMenu();
+      if (!id) return;
+      const row = state.currentItems.find((it) => Number(it.id) === id);
+      if (act === "detail") {
+        state.selectedId = id;
+        document.querySelectorAll("#proxy-tbody tr.is-selected").forEach((el) => el.classList.remove("is-selected"));
+        const tr = document.querySelector(`#proxy-tbody tr[data-id="${id}"]`);
+        if (tr) tr.classList.add("is-selected");
+        openDetailDrawer();
+        loadDetail(id);
+      } else if (act === "test") {
+        state.selectedId = id;
+        document.querySelectorAll("#proxy-tbody tr.is-selected").forEach((el) => el.classList.remove("is-selected"));
+        const tr = document.querySelector(`#proxy-tbody tr[data-id="${id}"]`);
+        if (tr) tr.classList.add("is-selected");
+        openDetailDrawer();
+        testSingleProxy(id);
+      } else if (act === "copy") {
+        if (row) copyText(formatProxyCopyLine(row), "已复制");
+      } else if (act === "set-exit") {
+        try {
+          const detail = row || await api(`/api/proxies/${id}`);
+          await createOrOpenExitForDetail(detail);
+        } catch (err) {
+          toast(`创建出口失败: ${err.message}`);
+        }
+      }
     });
 
     $("btn-theme").addEventListener("click", () => {
@@ -1343,9 +2147,8 @@
 
     $("btn-clear-failed").addEventListener("click", async () => {
       const btn = $("btn-clear-failed");
-      const src = $("filter-source").value || "";
+      const src = (state.colFilters.source && state.colFilters.source.length === 1 ? state.colFilters.source[0] : "") || $("filter-source").value || "";
       const originFilter = $("filter-origin").value || "";
-      // Safe default: only clear public failed nodes unless the user explicitly selected a subscription view
       let origin = "public";
       let scopeDesc = "公开池（不会删除你的订阅节点）";
       if (src.startsWith("sub:")) {
@@ -1362,19 +2165,21 @@
       try {
         const pre = await api("/api/proxies/clear-failed", {
           method: "POST",
-          body: JSON.stringify({ origin, source: src, dry_run: true }),
+          body: JSON.stringify({ origin, source: src, include_expired: true, dry_run: true }),
         });
         const cnt = Number(pre.count || 0);
+        const fCnt = Number(pre.failed_count || 0);
+        const eCnt = Number(pre.expired_count || 0);
         if (cnt <= 0) {
-          toast(`当前范围（${scopeDesc}）没有已失效节点`);
+          toast(`当前范围（${scopeDesc}）没有已失效或已过期节点`);
           return;
         }
-        if (!window.confirm(`确定清理 ${cnt} 条已失效节点吗？\n范围：${scopeDesc}`)) {
+        if (!window.confirm(`确定清理共 ${cnt} 条僵尸节点吗？\n明细：已失效 ${fCnt} 条 + 已过期 ${eCnt} 条\n范围：${scopeDesc}`)) {
           return;
         }
         const res = await api("/api/proxies/clear-failed", {
           method: "POST",
-          body: JSON.stringify({ origin, source: src }),
+          body: JSON.stringify({ origin, source: src, include_expired: true }),
         });
         toast(res.message || `已清理 ${res.deleted || 0} 条`);
         state.checkedIds.clear();
@@ -1425,27 +2230,66 @@
 
     let qTimer;
     $("filter-q").addEventListener("input", () => {
+      renderFilterButtons();
       clearTimeout(qTimer);
-      qTimer = setTimeout(() => refreshAll(false), 180);
+      qTimer = setTimeout(() => { state.page = 1; refreshAll(false); }, 180);
     });
+    const filterSelectMap = {
+      "filter-protocol": "proto",
+      "filter-status": "status",
+      "filter-anonymity": "anon",
+      "filter-residential": "res",
+      "filter-source": "source",
+      "filter-country": "exit",
+    };
     for (const id of ["filter-origin", "filter-protocol", "filter-status", "filter-anonymity", "filter-residential", "filter-source", "filter-country"]) {
-      $(id).addEventListener("change", () => refreshAll(false));
+      $(id).addEventListener("change", () => {
+        const key = filterSelectMap[id];
+        if (key) {
+          const val = $(id).value;
+          state.colFilters[key] = val ? [val] : [];
+        }
+        renderFilterButtons();
+        state.page = 1;
+        refreshAll(true);
+      });
     }
     $("btn-reset-filters").addEventListener("click", () => {
       for (const id of ["filter-q", "filter-origin", "filter-protocol", "filter-status", "filter-anonymity", "filter-residential", "filter-source", "filter-country"]) {
         $(id).value = "";
       }
-      refreshAll(false);
+      state.colFilters = { proto: [], status: [], anon: [], res: [], exit: [], source: [], maxLatency: 0 };
+      state.page = 1;
+      state.sortCol = "";
+      state.sortDir = "asc";
+      closeColFilterMenu();
+      renderSortHeaders();
+      renderFilterButtons();
+      refreshAll(true);
     });
 
     $("check-all").addEventListener("change", (e) => {
-      if (e.target.checked) state.currentItems.forEach((r) => state.checkedIds.add(r.id));
-      else state.currentItems.forEach((r) => state.checkedIds.delete(r.id));
-      updateCopySelectedBtn();
-      renderProxies({ items: state.currentItems, total: state.currentItems.length });
+      const check = e.target.checked;
+      state.currentItems.forEach((r) => {
+        const rid = Number(r.id);
+        if (check) state.checkedIds.add(rid);
+        else state.checkedIds.delete(rid);
+      });
+      document.querySelectorAll("#proxy-tbody .row-check").forEach((cb) => { cb.checked = check; });
+      document.querySelectorAll("#proxy-tbody tr[data-id]").forEach((tr) => {
+        tr.classList.toggle("is-checked", check);
+      });
+      updateSelectionUi();
     });
 
     $("proxy-tbody").addEventListener("click", (e) => {
+      const more = e.target.closest("[data-more-id]");
+      if (more) {
+        e.stopPropagation();
+        closeColVisMenu();
+        openRowActionMenu(more, Number(more.dataset.moreId));
+        return;
+      }
       const cp = e.target.closest("[data-copy-id]");
       if (cp) {
         e.stopPropagation();
@@ -1462,15 +2306,18 @@
         document.querySelectorAll("#proxy-tbody tr.is-selected").forEach((el) => el.classList.remove("is-selected"));
         const tr = tb.closest("tr");
         if (tr) tr.classList.add("is-selected");
+        openDetailDrawer();
         testSingleProxy(id);
         return;
       }
       const cb = e.target.closest(".row-check");
       if (cb) {
         const id = Number(cb.dataset.id);
+        const tr = cb.closest("tr");
         if (cb.checked) state.checkedIds.add(id);
         else state.checkedIds.delete(id);
-        updateCopySelectedBtn();
+        if (tr) tr.classList.toggle("is-checked", cb.checked);
+        updateSelectionUi();
         return;
       }
       const tr = e.target.closest("tr[data-id]");
@@ -1479,6 +2326,7 @@
       state.selectedId = id;
       document.querySelectorAll("#proxy-tbody tr.is-selected").forEach((el) => el.classList.remove("is-selected"));
       tr.classList.add("is-selected");
+      openDetailDrawer();
       loadDetail(id);
     });
 
@@ -1503,8 +2351,10 @@
         const sid = sp.dataset.srcProtoSource || "";
         const proto = sp.dataset.srcProto || "";
         $("filter-origin").value = "";
-        $("filter-source").value = sid;
-        $("filter-protocol").value = proto;
+        state.colFilters.source = sid ? [sid] : [];
+        state.colFilters.proto = proto ? [proto] : [];
+        syncTopControlsFromColFilters();
+        state.page = 1;
         switchTab("pool");
         await refreshAll(true);
       }
@@ -1515,27 +2365,36 @@
       const btn = e.target.closest("button");
       if (!btn) return;
       if (btn.dataset.chipToggle === "valid") {
-        $("filter-status").value = $("filter-status").value === "valid" ? "" : "valid";
+        state.colFilters.status = state.colFilters.status.includes("valid") ? [] : ["valid"];
       } else if (btn.dataset.chipToggle === "residential") {
-        $("filter-residential").value = $("filter-residential").value === "residential_any" ? "" : "residential_any";
+        state.colFilters.res = state.colFilters.res.includes("residential_any") ? [] : ["residential_any"];
       } else {
         $("filter-origin").value = btn.dataset.chipOrigin ?? "";
-        $("filter-source").value = btn.dataset.chipSource ?? "";
+        const sid = btn.dataset.chipSource ?? "";
+        state.colFilters.source = sid ? [sid] : [];
       }
+      syncTopControlsFromColFilters();
+      state.page = 1;
       await refreshAll(true);
     });
 
     $("chip-bar-protocols").addEventListener("click", async (e) => {
       const btn = e.target.closest("[data-chip-proto]");
       if (!btn) return;
-      $("filter-protocol").value = btn.dataset.chipProto ?? "";
+      const pv = btn.dataset.chipProto ?? "";
+      state.colFilters.proto = pv ? [pv] : [];
+      syncTopControlsFromColFilters();
+      state.page = 1;
       await refreshAll(true);
     });
 
     $("chip-bar-countries").addEventListener("click", async (e) => {
       const btn = e.target.closest("[data-chip-country]");
       if (!btn) return;
-      $("filter-country").value = btn.dataset.chipCountry ?? "";
+      const cv = btn.dataset.chipCountry ?? "";
+      state.colFilters.exit = cv ? [cv] : [];
+      syncTopControlsFromColFilters();
+      state.page = 1;
       await refreshAll(true);
     });
 
@@ -1713,6 +2572,7 @@
         max_latency_ms: Number($("gw-maxlat").value) || 0,
         max_retries: Number($("gw-retries").value) || 3,
         pinned_proxy_id: $("gw-pinned").value ? Number($("gw-pinned").value) : null,
+        pinned_fallback: $("gw-pin-fallback") ? $("gw-pin-fallback").checked : false,
         rotate_interval_minutes: Number($("gw-rotmin").value) || 0,
         source_filter: $("gw-source").value.trim(),
       };
@@ -1839,62 +2699,74 @@
       }
     });
 
+    async function createOrOpenExitForDetail(d) {
+      if (!d || !d.id) return;
+      const gwRes = await api("/api/gateways");
+      const gws = gwRes.gateways || [];
+      state.gatewaysCache = gws;
+      if (gwRes.meta) state.gwMeta = gwRes.meta;
+      if (Array.isArray(gwRes.endpoints)) state.gwEndpoints = gwRes.endpoints;
+
+      const existing = gws.find(
+        (g) => g.mode === "pinned" && Number(g.pinned_proxy_id) === Number(d.id)
+      );
+      if (existing) {
+        toast(`已存在出口「${existing.name}」(:${existing.listen_port})，已跳转至出口网关`);
+        closeDetailDrawer();
+        switchTab("gateways");
+        if (state.selectedDetail && Number(state.selectedDetail.id) === Number(d.id)) {
+          renderDetailObj(state.selectedDetail);
+        }
+        return;
+      }
+
+      const usedPorts = new Set(gws.map((g) => Number(g.listen_port)));
+      let nextPort = Math.max(18087, ...usedPorts) + 1;
+      while (usedPorts.has(nextPort) && nextPort < 65000) nextPort += 1;
+      const name = (d.node_name ? String(d.node_name).trim() : `${d.protocol} ${d.host}:${d.port}`).slice(0, 32);
+
+      const res = await api("/api/gateways", {
+        method: "POST",
+        body: JSON.stringify({
+          name,
+          listen_host: "0.0.0.0",
+          listen_port: nextPort,
+          enabled: true,
+          mode: "pinned",
+          origin_filter: d.origin || "subscription",
+          anonymity_filter: "",
+          residential_filter: "",
+          protocol_filter: "",
+          country_filter: "",
+          source_filter: "",
+          max_latency_ms: 0,
+          max_retries: 3,
+          pinned_proxy_id: Number(d.id),
+          pinned_fallback: true,
+          rotate_interval_minutes: 0,
+        }),
+      });
+      if (!res.ok) {
+        toast(res.message || "创建出口失败");
+        return;
+      }
+      toast(`已创建出口「${name}」(:${nextPort})，已在出口网关启用`);
+      await refreshAll(false);
+      await refreshGateways();
+      if (state.selectedDetail && Number(state.selectedDetail.id) === Number(d.id)) {
+        renderDetailObj(state.selectedDetail);
+      }
+      closeDetailDrawer();
+      switchTab("gateways");
+    }
+
     $("btn-set-exit").addEventListener("click", async () => {
       const d = state.selectedDetail;
       if (!d || !d.id) return;
       const btn = $("btn-set-exit");
       btn.disabled = true;
       try {
-        const gwRes = await api("/api/gateways");
-        const gws = gwRes.gateways || [];
-        state.gatewaysCache = gws;
-        if (gwRes.meta) state.gwMeta = gwRes.meta;
-        if (Array.isArray(gwRes.endpoints)) state.gwEndpoints = gwRes.endpoints;
-
-        const existing = gws.find(
-          (g) => g.mode === "pinned" && Number(g.pinned_proxy_id) === Number(d.id)
-        );
-        if (existing) {
-          toast(`已存在出口「${existing.name}」(:${existing.listen_port})，已跳转至出口网关`);
-          switchTab("gateways");
-          renderDetailObj(d);
-          return;
-        }
-
-        const usedPorts = new Set(gws.map((g) => Number(g.listen_port)));
-        let nextPort = Math.max(18087, ...usedPorts) + 1;
-        while (usedPorts.has(nextPort) && nextPort < 65000) nextPort += 1;
-        const name = (d.node_name ? String(d.node_name).trim() : `${d.protocol} ${d.host}:${d.port}`).slice(0, 32);
-
-        const res = await api("/api/gateways", {
-          method: "POST",
-          body: JSON.stringify({
-            name,
-            listen_host: "0.0.0.0",
-            listen_port: nextPort,
-            enabled: true,
-            mode: "pinned",
-            origin_filter: d.origin || "subscription",
-            anonymity_filter: "",
-            residential_filter: "",
-            protocol_filter: "",
-            country_filter: "",
-            source_filter: "",
-            max_latency_ms: 0,
-            max_retries: 3,
-            pinned_proxy_id: Number(d.id),
-            rotate_interval_minutes: 0,
-          }),
-        });
-        if (!res.ok) {
-          toast(res.message || "创建出口失败");
-          return;
-        }
-        toast(`已创建出口「${name}」(:${nextPort})，已在出口网关启用`);
-        await refreshAll(false);
-        await refreshGateways();
-        renderDetailObj(d);
-        switchTab("gateways");
+        await createOrOpenExitForDetail(d);
       } catch (e) {
         toast(`创建出口失败: ${e.message}`);
       } finally {
@@ -1914,7 +2786,7 @@
 
     $("btn-open-export").addEventListener("click", () => { $("export-modal").hidden = false; });
     $("btn-do-export").addEventListener("click", () => {
-      const p = getFilterParams();
+      const p = getFilterParams(true);
       p.set("scope", $("export-scope").value);
       p.set("format", $("export-format").value);
       window.location.href = `/api/export?${p.toString()}`;
@@ -1958,8 +2830,8 @@
       api("/api/sources/open", { method: "POST", body: JSON.stringify({ target: "data" }) });
     });
 
-    // Fetch Proxy modal events
-    $("btn-fetch-proxy").addEventListener("click", openFpModal);
+    // Fetch Proxy page events
+    $("btn-fetch-proxy").addEventListener("click", () => switchTab("fetchproxy"));
     $("fp-mode-chips").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-fp-mode]");
       if (!btn) return;
@@ -2005,6 +2877,11 @@
     $("fp-apply-subs").addEventListener("change", () => {
       state.fpDraft.apply_to_subscriptions = $("fp-apply-subs").checked;
     });
+    if ($("fp-auto-fallback")) {
+      $("fp-auto-fallback").addEventListener("change", () => {
+        state.fpDraft.auto_fallback = $("fp-auto-fallback").checked;
+      });
+    }
     $("btn-test-fp").addEventListener("click", async () => {
       const btn = $("btn-test-fp");
       const banner = $("fp-test-banner");
@@ -2027,20 +2904,156 @@
     $("btn-save-fp").addEventListener("click", async () => {
       try {
         state.fpDraft.custom_url = $("fp-custom-url").value.trim();
+        if ($("fp-auto-fallback")) state.fpDraft.auto_fallback = $("fp-auto-fallback").checked;
         const res = await api("/api/fetch-proxy", { method: "POST", body: JSON.stringify(state.fpDraft) });
         toast(res.message || (res.ok ? "已保存" : "保存失败"));
         if (res.ok) {
-          $("fp-modal").hidden = true;
           await refreshAll(false);
         }
       } catch (e) {
         toast(`保存失败: ${e.message}`);
       }
     });
+
+    // Settings (Notifications & Optional Auth)
+    $("btn-save-notify").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/settings/notify", {
+          method: "POST",
+          body: JSON.stringify({
+            enabled: $("notify-enabled").checked,
+            webhook_url: $("notify-webhook").value.trim(),
+            tg_bot_token: $("notify-tg-token").value.trim(),
+            tg_chat_id: $("notify-tg-chat").value.trim(),
+            fail_threshold: Number($("notify-threshold").value) || 3,
+            cooldown_minutes: Number($("notify-cooldown").value) || 15,
+          }),
+        });
+        toast(res.message || (res.ok ? "已保存" : "保存失败"));
+        if (res.ok) await refreshSettings();
+      } catch (e) {
+        toast(`保存失败: ${e.message}`);
+      }
+    });
+    $("btn-test-notify").addEventListener("click", async () => {
+      const btn = $("btn-test-notify");
+      const banner = $("notify-test-banner");
+      btn.disabled = true;
+      btn.textContent = "发送中…";
+      try {
+        const res = await api("/api/settings/notify/test", {
+          method: "POST",
+          body: JSON.stringify({
+            webhook_url: $("notify-webhook").value.trim(),
+            tg_bot_token: $("notify-tg-token").value.trim(),
+            tg_chat_id: $("notify-tg-chat").value.trim(),
+          }),
+        });
+        banner.hidden = false;
+        banner.className = `detail-last-banner ${res.ok ? "ok" : "fail"}`;
+        banner.textContent = res.message || (res.ok ? "测试推送成功" : "测试推送失败");
+      } catch (e) {
+        banner.hidden = false;
+        banner.className = "detail-last-banner fail";
+        banner.textContent = `发送失败: ${e.message}`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "测试推送";
+      }
+    });
+    $("btn-clear-webhook").addEventListener("click", async () => {
+      const res = await api("/api/settings/notify", { method: "POST", body: JSON.stringify({ clear_webhook_url: true }) });
+      toast(res.message || "已清除 Webhook");
+      await refreshSettings();
+    });
+    $("btn-clear-tg").addEventListener("click", async () => {
+      const res = await api("/api/settings/notify", { method: "POST", body: JSON.stringify({ clear_tg_token: true }) });
+      toast(res.message || "已清除 Telegram Token");
+      await refreshSettings();
+    });
+    $("btn-save-auth").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/settings/auth", {
+          method: "POST",
+          body: JSON.stringify({
+            panel_password: $("auth-panel-pwd").value,
+            proxy_username: $("auth-proxy-user").value.trim(),
+            proxy_password: $("auth-proxy-pwd").value,
+          }),
+        });
+        toast(res.message || (res.ok ? "已保存" : "保存失败"));
+        if (res.ok) {
+          await refreshSettings();
+          await refreshGateways();
+        }
+      } catch (e) {
+        toast(`保存失败: ${e.message}`);
+      }
+    });
+    $("btn-clear-panel-pwd").addEventListener("click", async () => {
+      if (!window.confirm("确定关闭 Web 面板登录密码吗？")) return;
+      const res = await api("/api/settings/auth", { method: "POST", body: JSON.stringify({ clear_panel_password: true }) });
+      toast(res.ok ? "已关闭面板密码保护" : (res.message || "操作失败"));
+      await refreshSettings();
+    });
+    $("btn-clear-proxy-auth").addEventListener("click", async () => {
+      if (!window.confirm("确定关闭出口网关代理鉴权吗？")) return;
+      const res = await api("/api/settings/auth", { method: "POST", body: JSON.stringify({ clear_proxy_auth: true }) });
+      toast(res.ok ? "已关闭出口代理鉴权" : (res.message || "操作失败"));
+      await refreshSettings();
+      await refreshGateways();
+    });
+
+    // Optional login overlay
+    const doLogin = async () => {
+      const errBox = $("login-error");
+      const pwd = $("login-password").value;
+      errBox.hidden = true;
+      try {
+        const r = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password: pwd }),
+        });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok || !data.ok) {
+          errBox.textContent = data.message || "密码错误";
+          errBox.hidden = false;
+          return;
+        }
+        $("login-overlay").hidden = true;
+        $("login-password").value = "";
+        if ($("btn-logout")) $("btn-logout").hidden = false;
+        await refreshAll(true);
+        schedulePoll();
+      } catch (e) {
+        errBox.textContent = e.message;
+        errBox.hidden = false;
+      }
+    };
+    $("btn-do-login").addEventListener("click", doLogin);
+    $("login-password").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") doLogin();
+    });
+    $("btn-logout").addEventListener("click", async () => {
+      await fetch("/api/auth/logout", { method: "POST" });
+      $("login-overlay").hidden = false;
+      $("btn-logout").hidden = true;
+    });
   }
 
   applyTheme(localStorage.getItem("rpp_theme") || "light");
   initColumnResizers();
   bindEvents();
-  refreshAll(true).then(schedulePoll);
+  fetch("/api/auth/status")
+    .then((r) => r.json())
+    .then((st) => {
+      if (st.auth_required && $("btn-logout")) $("btn-logout").hidden = false;
+      if (st.auth_required && !st.authenticated) {
+        $("login-overlay").hidden = false;
+        return;
+      }
+      refreshAll(true).then(schedulePoll);
+    })
+    .catch(() => refreshAll(true).then(schedulePoll));
 })();
