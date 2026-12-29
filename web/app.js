@@ -22,6 +22,7 @@
     fpDraft: { mode: "direct", subscription_name: "", proxy_id: null, custom_url: "", apply_to_sources: true, apply_to_subscriptions: true },
     fpData: { subscriptions: [], nodes: [] },
     testingIds: new Set(),
+    testingSentCnIds: new Set(),
     testingGwIds: new Set(),
     subSchedDirty: false,
     page: 1,
@@ -36,7 +37,7 @@
     rowMenuProxyId: null,
     lastStats: {},
     sourcesPayload: null,
-    colFilters: { proto: [], status: [], anon: [], res: [], exit: [], source: [], maxLatency: 0 },
+    colFilters: { proto: [], status: [], anon: [], res: [], exit: [], sent_cn: [], source: [], maxLatency: 0 },
     activeFilterCol: null,
     subDrawerId: null,
     subDrawerDetail: null,
@@ -50,6 +51,7 @@
     { key: "anon", label: "匿名度" },
     { key: "res", label: "出口属性" },
     { key: "exit", label: "地区 / 出口 IP" },
+    { key: "sent_cn", label: "送中 (G/M)" },
     { key: "source", label: "来源" },
     { key: "actions", label: "操作" },
   ];
@@ -112,6 +114,7 @@
     anon: 78,
     res: 90,
     exit: 215,
+    sent_cn: 122,
     source: 170,
     actions: 138,
   };
@@ -195,6 +198,7 @@
     anon: "筛选匿名度",
     res: "筛选出口属性",
     exit: "筛选国家 / 地区",
+    sent_cn: "筛选送中状态 (G/M)",
     source: "筛选来源 / 订阅",
   };
 
@@ -226,6 +230,7 @@
       ["filter-anonymity", "anon"],
       ["filter-residential", "res"],
       ["filter-country", "exit"],
+      ["filter-sent-cn", "sent_cn"],
       ["filter-source", "source"],
     ];
     for (const [id, key] of map) {
@@ -295,6 +300,17 @@
         if (!byCc.has(cc)) byCc.set(cc, { value: cc, label: `${fmtCountryLabel(cc)} (${cc})`, count: 0 });
       });
       return Array.from(byCc.values());
+    }
+    if (col === "sent_cn") {
+      const sc = chips.sent_cn || {};
+      return [
+        { value: "clean", label: "双正常 (未送中)", count: sc.clean ?? 0, dot: "var(--ok)" },
+        { value: "partial", label: "半送中 (G/M 其一 CN)", count: sc.partial ?? 0, dot: "var(--warn)" },
+        { value: "both", label: "全送中 (G/M 均 CN)", count: sc.both ?? 0, dot: "var(--danger)" },
+        { value: "google_cn", label: "Google 送中 (YT=CN)", count: sc.google_cn ?? 0, dot: "var(--danger)" },
+        { value: "meta_cn", label: "Meta 送中 (IG=CN)", count: sc.meta_cn ?? 0, dot: "var(--danger)" },
+        { value: "unknown", label: "未知 / 未检测", count: sc.unknown ?? 0, dot: "var(--text-soft)" },
+      ];
     }
     if (col === "source") {
       const bySid = new Map();
@@ -625,9 +641,10 @@
 
   function updateCopySelectedBtn() {
     const btn = $("btn-copy-selected");
-    if (!btn) return;
     const n = state.checkedIds.size;
-    btn.textContent = n > 0 ? `复制选中 (${n})` : "复制选中";
+    if (btn) btn.textContent = n > 0 ? `复制选中 (${n})` : "复制选中";
+    const cnBtn = $("btn-check-sent-cn");
+    if (cnBtn) cnBtn.textContent = n > 0 ? `检测送中 (${n})` : "检测送中";
   }
 
   async function api(url, opts = {}) {
@@ -721,6 +738,50 @@
     return `<span class="muted-small">未识别</span>`;
   }
 
+  function fmtSentCnBadge(st) {
+    const map = {
+      clean: ["双正常", "badge-sent-clean"],
+      partial: ["半送中", "badge-sent-partial"],
+      both: ["全送中", "badge-sent-both"],
+      unknown: ["未测", "badge-sent-unknown"],
+    };
+    const [label, cls] = map[st] || map.unknown;
+    return `<span class="badge ${cls}">${label}</span>`;
+  }
+
+  function fmtRegionMiniTag(prefix, code) {
+    if (!code) return `<span class="region-tag is-unk">${prefix}:—</span>`;
+    const c = String(code).toUpperCase();
+    const cls = c === "CN" ? "is-cn" : "is-ok";
+    return `<span class="region-tag ${cls}">${prefix}:${esc(c)}</span>`;
+  }
+
+  function fmtSentCnCell(r) {
+    const g = r.google_region || "";
+    const m = r.meta_region || "";
+    const st = r.sent_cn || ((g === "CN" && m === "CN") ? "both" : ((g === "CN" || m === "CN") ? "partial" : ((g && m) ? "clean" : "unknown")));
+    const checkedAt = r.sent_cn_checked_at ? `检测于 ${r.sent_cn_checked_at}` : "尚未检测送中";
+    const tip = `${checkedAt} · Google(YouTube GL): ${g || "未知"} · Meta(Instagram): ${m || "未知"}`;
+    const badgeLabel = (st === "unknown" && (g || m || r.sent_cn_checked_at))
+      ? `<span class="badge badge-sent-unknown">未知</span>`
+      : fmtSentCnBadge(st);
+    return `
+      <div class="sent-cn-cell" title="${esc(tip)}">
+        ${badgeLabel}
+        <div class="sent-cn-regions">${fmtRegionMiniTag("G", g)}${fmtRegionMiniTag("M", m)}</div>
+      </div>
+    `;
+  }
+
+  function fmtExcludeSentCn(val) {
+    return ({
+      any: "排除已知送中",
+      google: "排除Google送中",
+      meta: "排除Meta送中",
+      strict_clean: "仅双正常(G/M)",
+    })[val] || "";
+  }
+
   function fmtLatency(ms) {
     if (ms == null) return "—";
     const cls = ms < 800 ? "lat-fast" : ms < 2000 ? "lat-mid" : "lat-slow";
@@ -774,6 +835,7 @@
     const res = (state.colFilters.res || []).join(",") || $("filter-residential").value;
     const src = (state.colFilters.source || []).join(",") || $("filter-source").value;
     const country = (state.colFilters.exit || []).join(",") || $("filter-country").value;
+    const sentCn = (state.colFilters.sent_cn || []).join(",") || ($("filter-sent-cn")?.value || "");
     if (q) p.set("q", q);
     if (origin) p.set("origin", origin);
     if (proto) p.set("protocol", proto);
@@ -782,6 +844,7 @@
     if (res) p.set("residential", res);
     if (src) p.set("source", src);
     if (country) p.set("country", country);
+    if (sentCn) p.set("sent_cn", sentCn);
     if (state.colFilters.maxLatency > 0) p.set("max_latency", String(state.colFilters.maxLatency));
     const sortParam = state.sortCol ? `${state.sortCol}_${state.sortDir}` : "latency_asc";
     p.set("sort", sortParam);
@@ -883,6 +946,10 @@
       : "运行自动流水线";
     // Dual-lane: verify-selected stays enabled whenever at least one lane is free!
     $("btn-verify-selected").disabled = state.pubRunning && state.subRunning;
+    if ($("btn-check-sent-cn")) $("btn-check-sent-cn").disabled = state.pubRunning && state.subRunning;
+    if ($("chk-auto-sent-cn") && data.probe_options) {
+      $("chk-auto-sent-cn").checked = Boolean(data.probe_options.auto_check_sent_cn);
+    }
     $("btn-verify-all").disabled = state.pubRunning;
     $("btn-cancel").disabled = !state.isRunning;
     const subProbeBtn = $("btn-sub-probe-all");
@@ -995,6 +1062,9 @@
     srcButtons.push(`<span class="chip-sep"></span>`);
     srcButtons.push(`<button class="chip-btn is-ok-toggle ${curStatusList.includes("valid") ? "is-active" : ""}" data-chip-toggle="valid" type="button">仅可用</button>`);
     srcButtons.push(`<button class="chip-btn is-ok-toggle ${curResList.includes("residential_any") ? "is-active" : ""}" data-chip-toggle="residential" type="button">住宅/ISP</button>`);
+    const curSentCnList = state.colFilters.sent_cn || [];
+    const scCleanCnt = chips.sent_cn?.clean ?? 0;
+    srcButtons.push(`<button class="chip-btn is-ok-toggle ${curSentCnList.includes("clean") ? "is-active" : ""}" data-chip-toggle="sent_clean" type="button" title="仅看 Google 与 Meta 均非 CN 的节点">双正常(未送中)${scCleanCnt > 0 ? ` <span class="chip-count">${scCleanCnt}</span>` : ""}</button>`);
     $("chip-bar-sources").innerHTML = srcButtons.join("");
 
     // 2. Render dynamic protocol chips (HTTP / HTTPS / SOCKS5 / SOCKS4 / VMESS / VLESS / TROJAN / HYSTERIA2...)
@@ -1210,6 +1280,7 @@
           <td data-col="anon" class="${hid("anon")}">${esc(fmtAnon(r.anonymity))}</td>
           <td data-col="res" class="${hid("res")}">${fmtResType(r.residential_type)}</td>
           <td data-col="exit" class="${hid("exit")}">${exitHtml}</td>
+          <td data-col="sent_cn" class="${hid("sent_cn")}">${fmtSentCnCell(r)}</td>
           <td data-col="source" class="muted-small ${hid("source")}" title="${esc(r.source_id)}">${esc(r.source_id)}</td>
           <td data-col="actions" class="${hid("actions")}"><div class="col-actions"><button class="row-test-btn" data-test-id="${rid}" type="button" ${isTesting ? "disabled" : ""}>${isTesting ? "测速中" : "测试"}</button><button class="row-copy-btn" data-copy-id="${rid}" type="button" title="复制连接地址">复制</button><button class="row-more-btn" data-more-id="${rid}" type="button" title="更多操作">${moreIcon}</button></div></td>
         </tr>
@@ -1279,6 +1350,7 @@
         g.anonymity_filter ? `匿名:${fmtAnon(g.anonymity_filter)}` : "",
         g.residential_filter ? `属性:${g.residential_filter === "residential_any" ? "住宅/ISP" : g.residential_filter}` : "",
         g.country_filter ? `地区:${g.country_filter}` : "",
+        g.exclude_sent_cn ? fmtExcludeSentCn(g.exclude_sent_cn) : "",
         g.max_latency_ms > 0 ? `≤${g.max_latency_ms}ms` : "",
         g.source_filter ? `源:${g.source_filter}` : "",
         pinnedLabel,
@@ -1483,12 +1555,20 @@
       const dotColor = st === "valid" ? "var(--ok)" : (st === "failed" ? "var(--danger)" : (st === "expired" ? "var(--warn)" : "var(--primary)"));
       const latTxt = n.latency_ms != null ? `${n.latency_ms}ms` : (statusLabelMap[st] || st);
       const isTesting = state.testingIds.has(Number(n.id));
+      const cnBadge = n.sent_cn === "both"
+        ? `<span class="region-tag is-cn" title="Google/Meta 均判定为 CN">全送中</span>`
+        : (n.sent_cn === "partial"
+            ? `<span class="region-tag is-cn" title="Google:${esc(n.google_region || "?")} / Meta:${esc(n.meta_region || "?")}">半送中</span>`
+            : (n.sent_cn === "clean"
+                ? `<span class="region-tag is-ok" title="Google:${esc(n.google_region)} / Meta:${esc(n.meta_region)}">未送中</span>`
+                : ""));
       return `
         <div class="sub-node-row">
           <div class="sub-node-main">
             <span class="status-dot" style="background:${dotColor};margin-right:0"></span>
             <span class="sub-node-name" title="${esc(nm)}">${esc(nm)}</span>
             <span class="badge badge-proto">${esc(n.protocol)}</span>
+            ${cnBadge}
           </div>
           <span class="sub-node-meta mono">${esc(n.country_code || "")} ${esc(latTxt)}</span>
           <div style="display:flex;gap:4px;flex-shrink:0">
@@ -1591,6 +1671,11 @@
     const tBtn = $("btn-test-detail");
     tBtn.disabled = state.testingIds.has(d.id);
     tBtn.textContent = state.testingIds.has(d.id) ? "测速中…" : "测试";
+    const cnBtn = $("btn-check-sent-cn-detail");
+    if (cnBtn) {
+      cnBtn.disabled = state.testingSentCnIds.has(d.id);
+      cnBtn.textContent = state.testingSentCnIds.has(d.id) ? "检测中…" : "测送中";
+    }
 
     const hist = d.history || [];
     let lastBanner = "";
@@ -1626,6 +1711,10 @@
         <div class="kv-k">出口属性</div><div class="kv-v">${fmtResType(d.residential_type)}</div>
         <div class="kv-k">出口 IP</div><div class="kv-v mono">${esc(d.exit_ip || "—")}</div>
         <div class="kv-k">地区</div><div class="kv-v">${esc([d.country_name || d.country_code, d.region, d.city].filter(Boolean).join(" / ") || "—")}</div>
+        <div class="kv-k">送中状态</div><div class="kv-v">${(d.sent_cn === "unknown" && (d.google_region || d.meta_region || d.sent_cn_checked_at)) ? `<span class="badge badge-sent-unknown">未知</span>` : fmtSentCnBadge(d.sent_cn || "unknown")}</div>
+        <div class="kv-k">Google (GL)</div><div class="kv-v">${fmtRegionMiniTag("YT", d.google_region)} ${d.google_region ? esc(fmtCountryLabel(d.google_region)) : `<span class="muted-small">未识别 / 未检测</span>`}</div>
+        <div class="kv-k">Meta (IG)</div><div class="kv-v">${fmtRegionMiniTag("IG", d.meta_region)} ${d.meta_region ? esc(fmtCountryLabel(d.meta_region)) : `<span class="muted-small">未识别 / 未检测</span>`}</div>
+        ${d.sent_cn_checked_at ? `<div class="kv-k">送中检测时间</div><div class="kv-v">${esc(d.sent_cn_checked_at)}</div>` : ""}
         <div class="kv-k">ASN</div><div class="kv-v">${esc(d.asn || "—")}</div>
         <div class="kv-k">ISP / 组织</div><div class="kv-v">${esc(d.isp || d.org || "—")}</div>
         <div class="kv-k">来源</div><div class="kv-v">${esc(d.source_id)}</div>
@@ -1637,6 +1726,34 @@
       <div class="hist-title">验证历史（最近 20 次）</div>
       ${histHtml}
     `;
+  }
+
+  async function checkSentCnSingleProxy(id) {
+    if (!id || state.testingSentCnIds.has(id)) return;
+    state.testingSentCnIds.add(id);
+    if (state.selectedId === id && $("btn-check-sent-cn-detail")) {
+      $("btn-check-sent-cn-detail").disabled = true;
+      $("btn-check-sent-cn-detail").textContent = "检测中…";
+    }
+    toast("正在检测 Google / Meta 归属（送中检测）…");
+    try {
+      const res = await api("/api/proxies/check-sent-cn", {
+        method: "POST",
+        body: JSON.stringify({ id }),
+      });
+      toast(res.message || "送中检测完成");
+      state.selectedId = id;
+      if (res.detail) renderDetailObj(res.detail);
+      await refreshAll(true);
+    } catch (err) {
+      if (!err.authRequired) toast(`送中检测失败: ${err.message}`);
+    } finally {
+      state.testingSentCnIds.delete(id);
+      if (state.selectedId === id && $("btn-check-sent-cn-detail")) {
+        $("btn-check-sent-cn-detail").disabled = false;
+        $("btn-check-sent-cn-detail").textContent = "测送中";
+      }
+    }
   }
 
   async function loadDetail(id) {
@@ -1901,6 +2018,7 @@
     $("gw-proto").value = existing ? existing.protocol_filter : "";
     $("gw-country").value = existing ? existing.country_filter : "";
     $("gw-maxlat").value = existing ? existing.max_latency_ms : 0;
+    if ($("gw-exclude-sent-cn")) $("gw-exclude-sent-cn").value = existing ? (existing.exclude_sent_cn || "") : "";
     $("gw-retries").value = existing ? existing.max_retries : 3;
     $("gw-pinned").value = existing && existing.pinned_proxy_id ? existing.pinned_proxy_id : "";
     if ($("gw-pin-fallback")) $("gw-pin-fallback").checked = existing ? Boolean(existing.pinned_fallback) : true;
@@ -2272,6 +2390,14 @@
         if (tr) tr.classList.add("is-selected");
         openDetailDrawer();
         testSingleProxy(id);
+      } else if (act === "sent-cn") {
+        state.selectedId = id;
+        document.querySelectorAll("#proxy-tbody tr.is-selected").forEach((el) => el.classList.remove("is-selected"));
+        const tr = document.querySelector(`#proxy-tbody tr[data-id="${id}"]`);
+        if (tr) tr.classList.add("is-selected");
+        openDetailDrawer();
+        loadDetail(id);
+        checkSentCnSingleProxy(id);
       } else if (act === "copy") {
         if (row) copyText(formatProxyCopyLine(row), "已复制");
       } else if (act === "set-exit") {
@@ -2313,6 +2439,45 @@
         await refreshAll(false);
         schedulePoll();
       } catch (e) { toast(e.message); }
+    });
+
+    $("btn-check-sent-cn").addEventListener("click", async () => {
+      const ids = Array.from(state.checkedIds);
+      let scope = "selected";
+      if (!ids.length) {
+        if (!window.confirm("未勾选具体节点，是否对池内全部可用节点批量检测送中（Google / Meta）？\n（每节点额外发送 2 个轻量 HTTPS 请求）")) {
+          return;
+        }
+        scope = "valid";
+      }
+      try {
+        const res = await api("/api/actions/check-sent-cn", {
+          method: "POST",
+          body: JSON.stringify({ ids, scope }),
+        });
+        toast(res.message || "已启动送中检测");
+        await refreshAll(false);
+        schedulePoll();
+      } catch (e) {
+        if (!e.authRequired) toast(`启动失败: ${e.message}`);
+      }
+    });
+
+    $("chk-auto-sent-cn").addEventListener("change", async (e) => {
+      const enabled = Boolean(e.target.checked);
+      try {
+        const res = await api("/api/settings/probe", {
+          method: "POST",
+          body: JSON.stringify({ auto_check_sent_cn: enabled }),
+        });
+        toast(enabled ? "已开启：测速验证将顺带检测 Google / Meta 送中" : "已关闭：常规测速不再顺带检测送中");
+        if (res.probe_options) {
+          e.target.checked = Boolean(res.probe_options.auto_check_sent_cn);
+        }
+      } catch (err) {
+        e.target.checked = !enabled;
+        if (!err.authRequired) toast(`保存失败: ${err.message}`);
+      }
     });
 
     $("btn-copy-selected").addEventListener("click", async () => {
@@ -2436,10 +2601,11 @@
       "filter-status": "status",
       "filter-anonymity": "anon",
       "filter-residential": "res",
+      "filter-sent-cn": "sent_cn",
       "filter-source": "source",
       "filter-country": "exit",
     };
-    for (const id of ["filter-origin", "filter-protocol", "filter-status", "filter-anonymity", "filter-residential", "filter-source", "filter-country"]) {
+    for (const id of ["filter-origin", "filter-protocol", "filter-status", "filter-anonymity", "filter-residential", "filter-sent-cn", "filter-source", "filter-country"]) {
       $(id).addEventListener("change", () => {
         const key = filterSelectMap[id];
         if (key) {
@@ -2452,10 +2618,10 @@
       });
     }
     $("btn-reset-filters").addEventListener("click", () => {
-      for (const id of ["filter-q", "filter-origin", "filter-protocol", "filter-status", "filter-anonymity", "filter-residential", "filter-source", "filter-country"]) {
+      for (const id of ["filter-q", "filter-origin", "filter-protocol", "filter-status", "filter-anonymity", "filter-residential", "filter-sent-cn", "filter-source", "filter-country"]) {
         $(id).value = "";
       }
-      state.colFilters = { proto: [], status: [], anon: [], res: [], exit: [], source: [], maxLatency: 0 };
+      state.colFilters = { proto: [], status: [], anon: [], res: [], exit: [], sent_cn: [], source: [], maxLatency: 0 };
       state.page = 1;
       state.sortCol = "";
       state.sortDir = "asc";
@@ -2530,6 +2696,9 @@
     $("btn-test-detail").addEventListener("click", () => {
       if (state.selectedId) testSingleProxy(state.selectedId);
     });
+    $("btn-check-sent-cn-detail").addEventListener("click", () => {
+      if (state.selectedId) checkSentCnSingleProxy(state.selectedId);
+    });
 
     $("sources-list").addEventListener("click", async (e) => {
       const btn = e.target.closest("[data-toggle-src]");
@@ -2565,6 +2734,8 @@
         state.colFilters.status = state.colFilters.status.includes("valid") ? [] : ["valid"];
       } else if (btn.dataset.chipToggle === "residential") {
         state.colFilters.res = state.colFilters.res.includes("residential_any") ? [] : ["residential_any"];
+      } else if (btn.dataset.chipToggle === "sent_clean") {
+        state.colFilters.sent_cn = state.colFilters.sent_cn.includes("clean") ? [] : ["clean"];
       } else {
         $("filter-origin").value = btn.dataset.chipOrigin ?? "";
         const sid = btn.dataset.chipSource ?? "";
@@ -2767,6 +2938,7 @@
         protocol_filter: $("gw-proto").value.trim(),
         country_filter: $("gw-country").value.trim(),
         max_latency_ms: Number($("gw-maxlat").value) || 0,
+        exclude_sent_cn: $("gw-exclude-sent-cn") ? $("gw-exclude-sent-cn").value : "",
         max_retries: Number($("gw-retries").value) || 3,
         pinned_proxy_id: $("gw-pinned").value ? Number($("gw-pinned").value) : null,
         pinned_fallback: $("gw-pin-fallback") ? $("gw-pin-fallback").checked : false,

@@ -169,6 +169,7 @@ def make_handler(manager: PoolManager, web_dir: Path):
                             origin=qval("origin"),
                             country=qval("country"),
                             max_latency=max_latency,
+                            sent_cn=qval("sent_cn"),
                         ),
                     })
                     return
@@ -194,6 +195,7 @@ def make_handler(manager: PoolManager, web_dir: Path):
                         origin=qval("origin"),
                         country=qval("country"),
                         max_latency=max_latency,
+                        sent_cn=qval("sent_cn"),
                         limit=limit,
                         offset=offset,
                         sort=qval("sort", "latency_asc"),
@@ -239,6 +241,7 @@ def make_handler(manager: PoolManager, web_dir: Path):
                         origin=qval("origin"),
                         country=qval("country"),
                         max_latency=max_latency,
+                        sent_cn=qval("sent_cn"),
                         limit=5000,
                         sort=qval("sort", "latency_asc"),
                     )
@@ -329,7 +332,13 @@ def make_handler(manager: PoolManager, web_dir: Path):
                     self._send_json({"ok": False, "error": "unauthorized", "auth_required": True}, 401)
                     return
 
-                if path == "/api/settings/notify":
+                if path == "/api/settings/probe":
+                    body = self._read_json_body()
+                    cfg = manager.save_probe_options(body)
+                    self._send_json({"ok": True, "message": "探测选项已保存", "probe_options": cfg})
+                    return
+
+                if path == "/api/proxies/test":
                     body = self._read_json_body()
                     ok, msg, cfg = manager.save_notify_config(body)
                     self._send_json({"ok": ok, "message": msg, "notify": cfg}, 200 if ok else 400)
@@ -385,6 +394,24 @@ def make_handler(manager: PoolManager, web_dir: Path):
                         origin=origin, source=source, include_expired=include_expired, include_pending=include_pending
                     )
                     self._send_json({"ok": True, "deleted": deleted, "message": msg})
+                    return
+
+                if path == "/api/proxies/check-sent-cn":
+                    body = self._read_json_body()
+                    pid = int(body.get("id") or 0)
+                    if pid <= 0:
+                        self._send_json({"ok": False, "message": "无效的代理 ID"}, 400)
+                        return
+                    ok, msg, data = manager.check_sent_cn_single(pid)
+                    self._send_json({"ok": ok, "message": msg, **data}, 200)
+                    return
+
+                if path == "/api/actions/check-sent-cn":
+                    body = self._read_json_body()
+                    ids = body.get("ids") or []
+                    scope = str(body.get("scope") or "selected").strip().lower()
+                    ok, msg = manager.start_check_sent_cn(ids, scope=scope)
+                    self._send_json({"ok": ok, "message": msg}, 200 if ok else 409)
                     return
 
                 if path == "/api/actions/run":

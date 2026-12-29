@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gzip
 import json
 import re
 import socket
@@ -10,9 +11,39 @@ import struct
 import time
 import urllib.request
 from typing import Any, Callable, Optional
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
-from .models import ENCRYPTED_PROTOCOLS, AppSettings, ProbeResult
+from .models import ENCRYPTED_PROTOCOLS, AppSettings, ProbeResult, compute_sent_cn_status, normalize_region_code
+
+_GOOGLE_GL_RE = re.compile(r'(?:\\?"GL\\?")\s*:\s*(?:\\?"([A-Z]{2})\\?")')
+_META_CC_RE = re.compile(r'(?:\\?"country_code\\?")\s*:\s*(?:\\?"([A-Z]{2})\\?")')
+
+_YOUTUBE_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+_YOUTUBE_COOKIE = (
+    "CONSENT=YES+cb.20230531-07-p0.en+FX+000; "
+    "SOCS=CAISHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg"
+)
+_INSTAGRAM_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 "
+    "(KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+)
+
+
+def parse_google_gl(html_text: str) -> Optional[str]:
+    if not html_text:
+        return None
+    m = _GOOGLE_GL_RE.search(html_text)
+    return normalize_region_code(m.group(1)) if m else None
+
+
+def parse_meta_country_code(html_text: str) -> Optional[str]:
+    if not html_text:
+        return None
+    m = _META_CC_RE.search(html_text)
+    return normalize_region_code(m.group(1)) if m else None
 
 _DATACENTER_KEYWORDS = (
     "amazon", "aws", "google cloud", "google llc", "microsoft", "azure",
@@ -544,12 +575,433 @@ async def _probe_https_tunnel(
         await _safe_close_writer(writer)
 
 
+async def _read_http_body_streaming(
+    reader: asyncio.StreamReader,
+    headers: dict[str, str],
+    timeout: float,
+    max_bytes: int = 524288,
+    early_regex: Optional[re.Pattern[str]] = None,
+) -> bytes:
+    """Read HTTP response body (supporting Content-Length & chunked) with optional early regex stop."""
+    deadline = time.monotonic() + max(0.5, float(timeout))
+    is_chunked = "chunked" in headers.get("transfer-encoding", "").lower()
+    is_gzip = "gzip" in headers.get("content-encoding", "").lower()
+    cl_raw = headers.get("content-length", "")
+    content_length = int(cl_raw) if cl_raw.isdigit() else None
+
+    def _rem() -> float:
+        r = deadline - time.monotonic()
+        if r <= 0:
+            raise asyncio.TimeoutError("response deadline exceeded")
+        return r
+
+    def _hit(buf: bytes) -> bool:
+        if early_regex is None or is_gzip or not buf:
+            return False
+        # Only inspect a sliding tail + prefix window cheaply
+        return early_regex.search(buf.decode("utf-8", errors="ignore")) is not None
+
+    out = bytearray()
+    if is_chunked:
+        while len(out) < max_bytes:
+            try:
+                size_line = await asyncio.wait_for(reader.readline(), timeout=_rem())
+            except asyncio.TimeoutError:
+                break
+            if not size_line:
+                break
+            sz_tok = size_line.split(b";", 1)[0].strip()
+            if not sz_tok:
+                continue
+            try:
+                chunk_len = int(sz_tok, 16)
+            except ValueError:
+                break
+            if chunk_len <= 0:
+                break
+            read_left = min(chunk_len, max_bytes - len(out))
+            while read_left > 0:
+                step = min(16384, read_left)
+                try:
+                    data = await asyncio.wait_for(reader.readexactly(step), timeout=_rem())
+                except asyncio.IncompleteReadError as exc:
+                    if exc.partial:
+                        out.extend(exc.partial)
+                    return bytes(out)
+                except asyncio.TimeoutError:
+                    return bytes(out)
+                out.extend(data)
+                read_left -= len(data)
+                if _hit(out):
+                    return bytes(out)
+            if chunk_len > max_bytes:
+                break
+            try:
+                await asyncio.wait_for(reader.readexactly(2), timeout=_rem())
+            except Exception:
+                break
+    else:
+        target_max = min(content_length, max_bytes) if content_length is not None else max_bytes
+        while len(out) < target_max:
+            step = min(16384, target_max - len(out))
+            try:
+                chunk = await asyncio.wait_for(reader.read(step), timeout=_rem())
+            except asyncio.TimeoutError:
+                break
+            if not chunk:
+                break
+            out.extend(chunk)
+            if _hit(out):
+                break
+
+    raw_bytes = bytes(out)
+    if is_gzip and raw_bytes:
+        try:
+            raw_bytes = gzip.decompress(raw_bytes)
+        except Exception:
+            pass
+    return raw_bytes
+
+
+async def _https_get_via_proxy(
+    proxy: dict[str, Any],
+    url: str,
+    headers: dict[str, str],
+    target_ip_cache: dict[str, str],
+    connect_timeout: float = 6.0,
+    read_timeout: float = 10.0,
+    max_bytes: int = 524288,
+    early_regex: Optional[re.Pattern[str]] = None,
+    max_redirects: int = 2,
+) -> tuple[int, dict[str, str], bytes]:
+    """Perform a strict-TLS HTTPS GET through any pool proxy without forcing IPv4."""
+    cur_url = url
+    last_status = 0
+    last_hdrs: dict[str, str] = {}
+    last_body = b""
+
+    for _hop in range(max_redirects + 1):
+        parsed = urlparse(cur_url)
+        if parsed.scheme != "https" or not parsed.hostname:
+            raise ValueError(f"unsupported redirect url: {cur_url[:80]}")
+        target_host = parsed.hostname
+        target_port = parsed.port or 443
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        proto = str(proxy["protocol"]).lower()
+        if proto in ENCRYPTED_PROTOCOLS:
+            bport = int(proxy.get("bridge_port") or 0)
+            if bport <= 0:
+                raise ConnectionError("mihomo bridge not ready")
+            proto, host, port, username, password = "http", "127.0.0.1", bport, None, None
+        else:
+            host = str(proxy["host"])
+            port = int(proxy["port"])
+            username = proxy.get("username")
+            password = proxy.get("password")
+
+        writer: Optional[asyncio.StreamWriter] = None
+        try:
+            proxy_ssl_ctx = None
+            if proto == "https":
+                proxy_ssl_ctx = ssl.create_default_context()
+                proxy_ssl_ctx.check_hostname = False
+                proxy_ssl_ctx.verify_mode = ssl.CERT_NONE
+
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port, ssl=proxy_ssl_ctx),
+                timeout=connect_timeout,
+            )
+
+            if proto in ("http", "https"):
+                auth_hdr = ""
+                if username and password:
+                    tok = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
+                    auth_hdr = f"Proxy-Authorization: Basic {tok}\r\n"
+                req = (
+                    f"CONNECT {target_host}:{target_port} HTTP/1.1\r\n"
+                    f"Host: {target_host}:{target_port}\r\n"
+                    f"{auth_hdr}"
+                    f"Proxy-Connection: keep-alive\r\n\r\n"
+                )
+                writer.write(req.encode("latin-1"))
+                await asyncio.wait_for(writer.drain(), timeout=connect_timeout)
+                head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=connect_timeout)
+                status_line = head.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+                parts = status_line.split(" ", 2)
+                if len(parts) < 2 or not parts[1].startswith("2"):
+                    raise ConnectionError(f"CONNECT rejected: {status_line[:50]}")
+            elif proto == "socks5":
+                # ATYP=0x03 passes domain name directly so IPv6-capable nodes exit natively
+                await _socks5_handshake(
+                    reader, writer, target_host, target_port, username, password, connect_timeout
+                )
+            elif proto == "socks4":
+                tip = target_ip_cache.get(target_host)
+                if not tip:
+                    tip = await asyncio.get_running_loop().run_in_executor(
+                        None, socket.gethostbyname, target_host
+                    )
+                    target_ip_cache[target_host] = tip
+                await _socks4_handshake(reader, writer, tip, target_port, connect_timeout)
+            else:
+                raise ConnectionError(f"unsupported protocol: {proto}")
+
+            strict_ssl = ssl.create_default_context()
+            await asyncio.wait_for(
+                writer.start_tls(strict_ssl, server_hostname=target_host),
+                timeout=connect_timeout,
+            )
+
+            hdr_lines = [
+                f"GET {path} HTTP/1.1\r\n",
+                f"Host: {target_host}\r\n",
+            ]
+            has_enc = False
+            for k, v in headers.items():
+                if k.lower() == "accept-encoding":
+                    has_enc = True
+                hdr_lines.append(f"{k}: {v}\r\n")
+            if not has_enc:
+                hdr_lines.append("Accept-Encoding: identity\r\n")
+            hdr_lines.append("Connection: close\r\n\r\n")
+            writer.write("".join(hdr_lines).encode("latin-1", errors="ignore"))
+            await asyncio.wait_for(writer.drain(), timeout=connect_timeout)
+
+            raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=read_timeout)
+            lines = raw_head.decode("iso-8859-1", errors="replace").split("\r\n")
+            parts = lines[0].split(" ", 2) if lines else []
+            last_status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+            last_hdrs = {}
+            for ln in lines[1:]:
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    last_hdrs[k.strip().lower()] = v.strip()
+
+            if last_status in (301, 302, 303, 307, 308) and last_hdrs.get("location"):
+                nxt = urljoin(cur_url, last_hdrs["location"])
+                if urlparse(nxt).scheme == "https" and _hop < max_redirects:
+                    cur_url = nxt
+                    continue
+
+            last_body = await _read_http_body_streaming(
+                reader,
+                last_hdrs,
+                timeout=read_timeout,
+                max_bytes=max_bytes,
+                early_regex=early_regex,
+            )
+            return last_status, last_hdrs, last_body
+        finally:
+            await _safe_close_writer(writer)
+
+    return last_status, last_hdrs, last_body
+
+
+async def _check_google_region(
+    proxy: dict[str, Any],
+    settings: AppSettings,
+    target_ip_cache: dict[str, str],
+    cancel_event: asyncio.Event,
+) -> tuple[Optional[str], Optional[str]]:
+    hdrs = {
+        "User-Agent": _YOUTUBE_UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Cookie": _YOUTUBE_COOKIE,
+    }
+    conn_to = max(5.0, float(settings.connect_timeout_seconds))
+    read_to = max(9.0, float(settings.timeout_seconds) + 3.0)
+    last_err: Optional[str] = None
+    for url in ("https://www.youtube.com/premium", "https://www.youtube.com/"):
+        if cancel_event.is_set():
+            return None, "cancelled"
+        try:
+            status, _rh, body = await _https_get_via_proxy(
+                proxy, url, hdrs, target_ip_cache,
+                connect_timeout=conn_to,
+                read_timeout=read_to,
+                max_bytes=655360,
+                early_regex=_GOOGLE_GL_RE,
+            )
+            if status == 200 and body:
+                code = parse_google_gl(body.decode("utf-8", errors="ignore"))
+                if code:
+                    return code, None
+                last_err = "GL field missing"
+            else:
+                last_err = f"HTTP {status}"
+        except asyncio.TimeoutError:
+            last_err = "timeout"
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {str(exc)[:60]}"
+    return None, last_err
+
+
+async def _check_meta_region(
+    proxy: dict[str, Any],
+    settings: AppSettings,
+    target_ip_cache: dict[str, str],
+    cancel_event: asyncio.Event,
+) -> tuple[Optional[str], Optional[str]]:
+    hdrs = {
+        "User-Agent": _INSTAGRAM_UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    conn_to = max(5.0, float(settings.connect_timeout_seconds))
+    read_to = max(9.0, float(settings.timeout_seconds) + 3.0)
+    last_err: Optional[str] = None
+    urls = (
+        "https://www.instagram.com/accounts/signup/phone/",
+        "https://www.instagram.com/",
+    )
+    for idx, url in enumerate(urls):
+        if cancel_event.is_set():
+            return None, "cancelled"
+        if idx > 0:
+            await asyncio.sleep(0.6)
+        try:
+            status, _rh, body = await _https_get_via_proxy(
+                proxy, url, hdrs, target_ip_cache,
+                connect_timeout=conn_to,
+                read_timeout=read_to,
+                max_bytes=262144,
+                early_regex=_META_CC_RE,
+            )
+            if status == 200 and body:
+                code = parse_meta_country_code(body.decode("utf-8", errors="ignore"))
+                if code:
+                    return code, None
+                last_err = "country_code missing"
+            else:
+                last_err = f"HTTP {status}"
+        except asyncio.TimeoutError:
+            last_err = "timeout"
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {str(exc)[:60]}"
+    return None, last_err
+
+
+async def check_sent_cn_for_proxy(
+    proxy: dict[str, Any],
+    settings: AppSettings,
+    target_ip_cache: Optional[dict[str, str]] = None,
+    cancel_event: Optional[asyncio.Event] = None,
+) -> dict[str, Any]:
+    cache = target_ip_cache if target_ip_cache is not None else {}
+    cev = cancel_event if cancel_event is not None else asyncio.Event()
+    pid = int(proxy["id"])
+    (g_code, g_err), (m_code, m_err) = await asyncio.gather(
+        _check_google_region(proxy, settings, cache, cev),
+        _check_meta_region(proxy, settings, cache, cev),
+    )
+    return {
+        "proxy_id": pid,
+        "google_region": g_code,
+        "meta_region": m_code,
+        "google_error": g_err,
+        "meta_error": m_err,
+        "sent_cn": compute_sent_cn_status(g_code, m_code),
+    }
+
+
+async def check_sent_cn_batch(
+    proxies: list[dict[str, Any]],
+    settings: AppSettings,
+    cancel_event: asyncio.Event,
+    concurrency: int = 8,
+    on_batch_done: Optional[Callable[[list[dict[str, Any]], int, int], None]] = None,
+) -> list[dict[str, Any]]:
+    total = len(proxies)
+    if total == 0:
+        return []
+    eff_conc = min(max(1, int(concurrency)), max(1, int(settings.concurrency)))
+    sem = asyncio.Semaphore(eff_conc)
+    target_ip_cache: dict[str, str] = {}
+    all_results: list[dict[str, Any]] = []
+    pending_flush: list[dict[str, Any]] = []
+    done = 0
+    last_flush_ts = time.monotonic()
+    flush_lock = asyncio.Lock()
+
+    async def worker(idx: int, p: dict[str, Any]) -> None:
+        nonlocal done, last_flush_ts
+        if cancel_event.is_set():
+            return
+        async with sem:
+            if cancel_event.is_set():
+                return
+            # Light stagger to reduce Instagram burst throttling
+            if idx > 0 and idx % eff_conc != 0:
+                await asyncio.sleep(0.08 * (idx % eff_conc))
+            try:
+                res = await asyncio.wait_for(
+                    check_sent_cn_for_proxy(p, settings, target_ip_cache, cancel_event),
+                    timeout=28.0,
+                )
+            except asyncio.TimeoutError:
+                res = {
+                    "proxy_id": int(p["id"]),
+                    "google_region": None,
+                    "meta_region": None,
+                    "google_error": "total timeout",
+                    "meta_error": "total timeout",
+                    "sent_cn": "unknown",
+                }
+            except asyncio.CancelledError:
+                raise
+
+            async with flush_lock:
+                done += 1
+                all_results.append(res)
+                pending_flush.append(res)
+                now_m = time.monotonic()
+                if on_batch_done and (
+                    done == 1
+                    or len(pending_flush) >= 5
+                    or (now_m - last_flush_ts) >= 0.5
+                    or done == total
+                ):
+                    chunk = list(pending_flush)
+                    pending_flush.clear()
+                    last_flush_ts = now_m
+                    on_batch_done(chunk, done, total)
+
+    tasks = [asyncio.create_task(worker(i, p)) for i, p in enumerate(proxies)]
+
+    async def _watch_cancel() -> None:
+        await cancel_event.wait()
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+
+    watcher = asyncio.create_task(_watch_cancel())
+    try:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        watcher.cancel()
+        try:
+            await watcher
+        except (asyncio.CancelledError, Exception):
+            pass
+
+    if pending_flush and on_batch_done:
+        on_batch_done(list(pending_flush), done, total)
+        pending_flush.clear()
+
+    return all_results
+
+
 async def probe_batch(
     proxies: list[dict[str, Any]],
     settings: AppSettings,
     local_ip: Optional[str],
     cancel_event: asyncio.Event,
     on_batch_done: Optional[Callable[[list[ProbeResult], int, int], None]] = None,
+    check_sent_cn: bool = False,
 ) -> list[ProbeResult]:
     total = len(proxies)
     if total == 0:
@@ -563,6 +1015,8 @@ async def probe_batch(
     flush_lock = asyncio.Lock()
 
     per_proxy_cap = max(12.0, float(settings.timeout_seconds) * 2.5 + float(settings.connect_timeout_seconds))
+    if check_sent_cn:
+        per_proxy_cap = max(per_proxy_cap, 36.0)
 
     async def _probe_one(p: dict[str, Any]) -> ProbeResult:
         # Stage 1: anti-honeypot primary HTTP check (ip-api.com gives geo/ISP/hosting immediately!)
@@ -616,6 +1070,21 @@ async def probe_batch(
             )
             if res_anon.ok and res_anon.anonymity != "unknown":
                 res.anonymity = res_anon.anonymity
+
+        # Stage 4 (optional, non-fatal): Google GL & Meta country_code "sent-to-CN" check
+        if res.ok and check_sent_cn and not cancel_event.is_set():
+            try:
+                cn = await asyncio.wait_for(
+                    check_sent_cn_for_proxy(p, settings, target_ip_cache, cancel_event),
+                    timeout=20.0,
+                )
+                res.google_region = cn.get("google_region")
+                res.meta_region = cn.get("meta_region")
+                res.sent_cn_checked = True
+            except Exception:
+                res.google_region = None
+                res.meta_region = None
+                res.sent_cn_checked = True
         return res
 
     async def worker(p: dict[str, Any]) -> None:

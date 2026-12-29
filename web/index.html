@@ -259,6 +259,16 @@
                 <option value="datacenter">机房</option>
                 <option value="unknown">未识别</option>
               </select>
+              <select class="select" id="filter-sent-cn" title="按 Google (YouTube GL) / Meta (Instagram) 送中状态筛选">
+                <option value="">全部送中</option>
+                <option value="clean">双正常 (未送中)</option>
+                <option value="any_cn">任意送中</option>
+                <option value="partial">半送中</option>
+                <option value="both">全送中</option>
+                <option value="google_cn">Google 送中</option>
+                <option value="meta_cn">Meta 送中</option>
+                <option value="unknown">未知 / 未检测</option>
+              </select>
               <select class="select" id="filter-source" hidden>
                 <option value="">全部来源</option>
               </select>
@@ -294,12 +304,19 @@
               <div class="action-left">
                 <button class="btn btn-primary" id="btn-run-pipeline" type="button">运行自动流水线</button>
                 <button class="btn" id="btn-verify-selected" type="button">验证选中</button>
+                <button class="btn" id="btn-check-sent-cn" type="button" title="检测选中节点（无勾选时检测全部可用节点）的 Google (YouTube GL) 与 Meta (Instagram) 归属，识别送中 / 半送中">检测送中</button>
                 <button class="btn" id="btn-copy-selected" type="button" title="将勾选的多条节点按行复制到剪贴板">复制选中</button>
                 <button class="btn" id="btn-verify-all" type="button">验证全部</button>
                 <button class="btn" id="btn-open-export" type="button">导出</button>
                 <button class="btn btn-danger-soft" id="btn-clear-failed" type="button" title="一键清理已失效和已过期节点（默认仅清理公开池，保护订阅节点）">清理失效/过期</button>
               </div>
-              <button class="btn btn-danger-outline" id="btn-cancel" type="button" disabled>取消任务</button>
+              <div class="action-right">
+                <label class="checkbox-label toolbar-inline-chk" title="开启后每次测速验证都会额外发 2 个请求检测 Google / Meta 归属（默认关闭以免拖慢大批量测速）">
+                  <input type="checkbox" id="chk-auto-sent-cn" />
+                  <span>测速顺带查送中</span>
+                </label>
+                <button class="btn btn-danger-outline" id="btn-cancel" type="button" disabled>取消任务</button>
+              </div>
             </div>
 
             <!-- Category Chip Bars -->
@@ -346,6 +363,7 @@
                       <th data-col="anon" class="resizable"><div class="dt-th-inner"><button class="dt-sort-btn" data-sort-col="anon" type="button"><span>匿名度</span><span class="dt-sort-icon" aria-hidden="true"></span></button><button class="dt-filter-btn" data-filter-col="anon" type="button" title="按匿名度筛选" aria-label="按匿名度筛选"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 3.2h11.6L9.4 8.3v3.8l-2.8 1.4V8.3L2.2 3.2z"/></svg></button></div></th>
                       <th data-col="res" class="resizable"><div class="dt-th-inner"><button class="dt-sort-btn" data-sort-col="res" type="button"><span>出口属性</span><span class="dt-sort-icon" aria-hidden="true"></span></button><button class="dt-filter-btn" data-filter-col="res" type="button" title="按出口属性筛选" aria-label="按出口属性筛选"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 3.2h11.6L9.4 8.3v3.8l-2.8 1.4V8.3L2.2 3.2z"/></svg></button></div></th>
                       <th data-col="exit" class="resizable"><div class="dt-th-inner"><button class="dt-sort-btn" data-sort-col="exit" type="button"><span>地区 / 出口 IP</span><span class="dt-sort-icon" aria-hidden="true"></span></button><button class="dt-filter-btn" data-filter-col="exit" type="button" title="按国家/地区筛选" aria-label="按国家/地区筛选"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 3.2h11.6L9.4 8.3v3.8l-2.8 1.4V8.3L2.2 3.2z"/></svg></button></div></th>
+                      <th data-col="sent_cn" class="resizable"><div class="dt-th-inner"><button class="dt-sort-btn" data-sort-col="sent_cn" type="button"><span>送中 (G/M)</span><span class="dt-sort-icon" aria-hidden="true"></span></button><button class="dt-filter-btn" data-filter-col="sent_cn" type="button" title="按送中状态筛选" aria-label="按送中状态筛选"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 3.2h11.6L9.4 8.3v3.8l-2.8 1.4V8.3L2.2 3.2z"/></svg></button></div></th>
                       <th data-col="source" class="resizable"><div class="dt-th-inner"><button class="dt-sort-btn" data-sort-col="source" type="button"><span>来源</span><span class="dt-sort-icon" aria-hidden="true"></span></button><button class="dt-filter-btn" data-filter-col="source" type="button" title="按来源/订阅筛选" aria-label="按来源/订阅筛选"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 3.2h11.6L9.4 8.3v3.8l-2.8 1.4V8.3L2.2 3.2z"/></svg></button></div></th>
                       <th data-col="actions" class="th-actions">操作</th>
                     </tr>
@@ -697,6 +715,7 @@
       <h2>代理详情</h2>
       <div class="detail-head-actions">
         <button class="btn btn-sm" id="btn-test-detail" type="button" disabled>测试</button>
+        <button class="btn btn-sm" id="btn-check-sent-cn-detail" type="button" disabled title="通过该节点实时检测 Google (YouTube GL) 与 Meta (Instagram) 归属">测送中</button>
         <button class="btn btn-sm btn-primary" id="btn-set-exit" type="button" disabled title="为当前节点一键创建固定对外出口端口（Pinned 锁定），并在「出口网关」中显示">设为出口</button>
         <button class="icon-btn" id="btn-close-detail" type="button" title="关闭详情 (Esc)" aria-label="关闭详情">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" width="15" height="15">
@@ -901,6 +920,22 @@
             <input class="input" id="gw-maxlat" type="number" min="0" value="0" />
           </div>
         </div>
+        <div class="form-grid-2">
+          <div class="form-group">
+            <label>最大延迟 (ms，0 不限)</label>
+            <input class="input" id="gw-maxlat" type="number" min="0" value="0" />
+          </div>
+          <div class="form-group">
+            <label>送中过滤 (Google / Meta)</label>
+            <select class="select" id="gw-exclude-sent-cn">
+              <option value="">不限</option>
+              <option value="any">排除已知送中（保留未知）</option>
+              <option value="google">排除 Google 送中</option>
+              <option value="meta">排除 Meta 送中</option>
+              <option value="strict_clean">仅双正常（Google &amp; Meta 均非 CN）</option>
+            </select>
+          </div>
+        </div>
 
         <div class="form-group">
           <label>协议筛选（点击变绿选中，不选 = 不限）</label>
@@ -1024,6 +1059,7 @@
     <div class="dt-menu-title">节点操作</div>
     <button class="dt-menu-item" data-row-act="detail" type="button">查看详情</button>
     <button class="dt-menu-item" data-row-act="test" type="button">单独测速</button>
+    <button class="dt-menu-item" data-row-act="sent-cn" type="button">检测送中 (G/M)</button>
     <button class="dt-menu-item" data-row-act="copy" type="button">复制连接地址</button>
     <div class="dt-menu-sep"></div>
     <button class="dt-menu-item dt-menu-accent" data-row-act="set-exit" type="button">一键设为固定出口</button>

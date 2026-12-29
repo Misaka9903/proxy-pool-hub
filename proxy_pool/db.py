@@ -7,7 +7,22 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from .models import ProbeResult, ProxyCandidate
+from .models import ProbeResult, ProxyCandidate, compute_sent_cn_status, normalize_region_code
+
+_SENT_CN_EXPR = """
+CASE
+    WHEN UPPER(COALESCE(google_region, '')) = 'CN' AND UPPER(COALESCE(meta_region, '')) = 'CN' THEN 'both'
+    WHEN UPPER(COALESCE(google_region, '')) = 'CN' OR UPPER(COALESCE(meta_region, '')) = 'CN' THEN 'partial'
+    WHEN UPPER(COALESCE(google_region, '')) != '' AND UPPER(COALESCE(meta_region, '')) != '' THEN 'clean'
+    ELSE 'unknown'
+END
+""".strip()
+
+
+def _hydrate_proxy_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    d = dict(row)
+    d["sent_cn"] = compute_sent_cn_status(d.get("google_region"), d.get("meta_region"))
+    return d
 
 LOCAL_TZ = datetime.now().astimezone().tzinfo or timezone(timedelta(hours=8))
 
@@ -71,6 +86,9 @@ class ProxyDatabase:
                 last_seen_at TEXT NOT NULL,
                 last_checked_at TEXT,
                 expires_at TEXT,
+                google_region TEXT,
+                meta_region TEXT,
+                sent_cn_checked_at TEXT,
                 UNIQUE(protocol, host, port)
             );
             CREATE INDEX IF NOT EXISTS idx_proxies_status ON proxies(status);
@@ -175,6 +193,7 @@ class ProxyDatabase:
                 max_retries INTEGER NOT NULL DEFAULT 3,
                 pinned_proxy_id INTEGER,
                 pinned_fallback INTEGER NOT NULL DEFAULT 0,
+                exclude_sent_cn TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
             );
             """
@@ -188,6 +207,9 @@ class ProxyDatabase:
             ("origin", "TEXT NOT NULL DEFAULT 'public'"),
             ("raw_config", "TEXT"),
             ("bridge_port", "INTEGER"),
+            ("google_region", "TEXT"),
+            ("meta_region", "TEXT"),
+            ("sent_cn_checked_at", "TEXT"),
         ]
         for col, ddl in migrations:
             if col not in existing_cols:
@@ -235,20 +257,25 @@ class ProxyDatabase:
                     first_seen_at TEXT NOT NULL,
                     last_seen_at TEXT NOT NULL,
                     last_checked_at TEXT,
-                    expires_at TEXT
+                    expires_at TEXT,
+                    google_region TEXT,
+                    meta_region TEXT,
+                    sent_cn_checked_at TEXT
                 );
                 INSERT INTO proxies_new (
                     id, protocol, host, port, username, password, source_id, status,
                     exit_ip, latency_ms, anonymity, residential_type, country_code, country_name,
                     region, city, asn, org, isp, is_hosting, is_mobile, is_proxy_flag,
                     fail_count, success_count, last_error, notes, node_name, origin, raw_config,
-                    bridge_port, first_seen_at, last_seen_at, last_checked_at, expires_at
+                    bridge_port, first_seen_at, last_seen_at, last_checked_at, expires_at,
+                    google_region, meta_region, sent_cn_checked_at
                 ) SELECT
                     id, protocol, host, port, username, password, source_id, status,
                     exit_ip, latency_ms, anonymity, residential_type, country_code, country_name,
                     region, city, asn, org, isp, is_hosting, is_mobile, is_proxy_flag,
                     fail_count, success_count, last_error, notes, node_name, origin, raw_config,
-                    bridge_port, first_seen_at, last_seen_at, last_checked_at, expires_at
+                    bridge_port, first_seen_at, last_seen_at, last_checked_at, expires_at,
+                    google_region, meta_region, sent_cn_checked_at
                 FROM proxies;
                 DROP TABLE proxies;
                 ALTER TABLE proxies_new RENAME TO proxies;
@@ -272,6 +299,8 @@ class ProxyDatabase:
             self._conn.execute("ALTER TABLE gateways ADD COLUMN rotate_interval_minutes INTEGER NOT NULL DEFAULT 0")
         if "pinned_fallback" not in gw_cols:
             self._conn.execute("ALTER TABLE gateways ADD COLUMN pinned_fallback INTEGER NOT NULL DEFAULT 0")
+        if "exclude_sent_cn" not in gw_cols:
+            self._conn.execute("ALTER TABLE gateways ADD COLUMN exclude_sent_cn TEXT NOT NULL DEFAULT ''")
         # Safe migrations for subscriptions quota/expiry metadata & filter rules
         sub_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(subscriptions)").fetchall()}
         for col_name, col_ddl in (
@@ -537,6 +566,7 @@ class ProxyDatabase:
         origin: str = "",
         country: str = "",
         max_latency: int = 0,
+        sent_cn: str = "",
     ) -> tuple[str, list[Any]]:
         def _split_csv(val: str, transform) -> list[str]:
             out: list[str] = []
@@ -599,6 +629,21 @@ class ProxyDatabase:
             where.append("latency_ms IS NOT NULL AND latency_ms <= ?")
             params.append(max_lat)
 
+        sent_vals = _split_csv(sent_cn, str.lower)
+        if sent_vals:
+            sent_clauses: list[str] = []
+            for sv in sent_vals:
+                if sv in ("clean", "partial", "both", "unknown"):
+                    sent_clauses.append(f"({_SENT_CN_EXPR}) = '{sv}'")
+                elif sv == "any_cn":
+                    sent_clauses.append("(UPPER(COALESCE(google_region,'')) = 'CN' OR UPPER(COALESCE(meta_region,'')) = 'CN')")
+                elif sv == "google_cn":
+                    sent_clauses.append("UPPER(COALESCE(google_region,'')) = 'CN'")
+                elif sv == "meta_cn":
+                    sent_clauses.append("UPPER(COALESCE(meta_region,'')) = 'CN'")
+            if sent_clauses:
+                where.append(f"({' OR '.join(sent_clauses)})")
+
         where_sql = f"WHERE {' AND '.join(where)}" if where else ""
         return where_sql, params
 
@@ -613,18 +658,24 @@ class ProxyDatabase:
         origin: str = "",
         country: str = "",
         max_latency: int = 0,
+        sent_cn: str = "",
     ) -> dict[str, Any]:
         # Faceted counts:
         # - origins stay global so the top bar always lets you switch between all sources/subscriptions
         # - protocols apply all active filters EXCEPT protocol
         # - countries apply all active filters EXCEPT country
+        # - sent_cn applies all active filters EXCEPT sent_cn
         proto_where, proto_params = self._build_proxy_where(
             q=q, protocol="", status=status, anonymity=anonymity, residential=residential,
-            source=source, origin=origin, country=country, max_latency=max_latency,
+            source=source, origin=origin, country=country, max_latency=max_latency, sent_cn=sent_cn,
         )
         c_where_raw, c_params = self._build_proxy_where(
             q=q, protocol=protocol, status=status, anonymity=anonymity, residential=residential,
-            source=source, origin=origin, country="", max_latency=max_latency,
+            source=source, origin=origin, country="", max_latency=max_latency, sent_cn=sent_cn,
+        )
+        sc_where, sc_params = self._build_proxy_where(
+            q=q, protocol=protocol, status=status, anonymity=anonymity, residential=residential,
+            source=source, origin=origin, country=country, max_latency=max_latency, sent_cn="",
         )
         if c_where_raw:
             country_where = f"{c_where_raw} AND country_code IS NOT NULL AND country_code != ''"
@@ -650,6 +701,21 @@ class ProxyDatabase:
                 """,
                 c_params,
             ).fetchall()
+            sc_row = self._conn.execute(
+                f"""
+                SELECT
+                    SUM(CASE WHEN ({_SENT_CN_EXPR}) = 'clean' THEN 1 ELSE 0 END) clean,
+                    SUM(CASE WHEN ({_SENT_CN_EXPR}) = 'partial' THEN 1 ELSE 0 END) partial,
+                    SUM(CASE WHEN ({_SENT_CN_EXPR}) = 'both' THEN 1 ELSE 0 END) both,
+                    SUM(CASE WHEN ({_SENT_CN_EXPR}) = 'unknown' THEN 1 ELSE 0 END) unknown,
+                    SUM(CASE WHEN UPPER(COALESCE(google_region,'')) = 'CN' THEN 1 ELSE 0 END) google_cn,
+                    SUM(CASE WHEN UPPER(COALESCE(meta_region,'')) = 'CN' THEN 1 ELSE 0 END) meta_cn,
+                    SUM(CASE WHEN UPPER(COALESCE(google_region,'')) = 'CN' OR UPPER(COALESCE(meta_region,'')) = 'CN' THEN 1 ELSE 0 END) any_cn
+                FROM proxies
+                {sc_where}
+                """,
+                sc_params,
+            ).fetchone()
         origins = {r["origin"]: {"total": int(r["total"] or 0), "valid": int(r["valid"] or 0)} for r in origin_rows}
         protocols = [
             {"protocol": r["protocol"], "total": int(r["total"] or 0), "valid": int(r["valid"] or 0)}
@@ -659,7 +725,16 @@ class ProxyDatabase:
             {"cc": r["cc"], "cn": r["cn"], "total": int(r["total"] or 0), "valid": int(r["valid"] or 0)}
             for r in country_rows
         ]
-        return {"origins": origins, "protocols": protocols, "countries": countries}
+        sent_cn_counts = {
+            "clean": int(sc_row["clean"] or 0),
+            "partial": int(sc_row["partial"] or 0),
+            "both": int(sc_row["both"] or 0),
+            "unknown": int(sc_row["unknown"] or 0),
+            "google_cn": int(sc_row["google_cn"] or 0),
+            "meta_cn": int(sc_row["meta_cn"] or 0),
+            "any_cn": int(sc_row["any_cn"] or 0),
+        }
+        return {"origins": origins, "protocols": protocols, "countries": countries, "sent_cn": sent_cn_counts}
 
     # ---------- Proxies ----------
     def upsert_candidates(self, candidates: Iterable[ProxyCandidate]) -> tuple[int, int, list[int]]:
@@ -769,7 +844,7 @@ class ProxyDatabase:
                 f"SELECT * FROM proxies WHERE id IN ({placeholders})",
                 ids,
             ).fetchall()
-        return [dict(r) for r in rows]
+        return [_hydrate_proxy_row(r) for r in rows]
 
     def get_all_proxy_rows_for_probe(self, limit: int = 0) -> list[dict[str, Any]]:
         sql = """
@@ -854,7 +929,10 @@ class ProxyDatabase:
                             fail_count = 0,
                             last_error = NULL,
                             last_checked_at = ?,
-                            expires_at = CASE WHEN origin = 'subscription' THEN NULL ELSE ? END
+                            expires_at = CASE WHEN origin = 'subscription' THEN NULL ELSE ? END,
+                            google_region = CASE WHEN ? THEN ? ELSE google_region END,
+                            meta_region = CASE WHEN ? THEN ? ELSE meta_region END,
+                            sent_cn_checked_at = CASE WHEN ? THEN ? ELSE sent_cn_checked_at END
                         WHERE id = ?
                         """,
                         (
@@ -875,6 +953,12 @@ class ProxyDatabase:
                             geo.get("residential_type"),
                             ts,
                             exp,
+                            1 if r.sent_cn_checked else 0,
+                            normalize_region_code(r.google_region),
+                            1 if r.sent_cn_checked else 0,
+                            normalize_region_code(r.meta_region),
+                            1 if r.sent_cn_checked else 0,
+                            ts if r.sent_cn_checked else None,
                             r.proxy_id,
                         ),
                     )
@@ -896,6 +980,29 @@ class ProxyDatabase:
                 self._conn.execute(
                     "DELETE FROM proxies WHERE COALESCE(origin, 'public') = 'public' AND status = 'failed' AND fail_count >= ?",
                     (max_fail_before_remove,),
+                )
+            self._conn.commit()
+
+    def update_sent_cn_results(self, items: list[dict[str, Any]]) -> None:
+        if not items:
+            return
+        ts = now_iso()
+        with self._lock:
+            for it in items:
+                pid = int(it.get("proxy_id") or 0)
+                if pid <= 0:
+                    continue
+                g = normalize_region_code(it.get("google_region"))
+                m = normalize_region_code(it.get("meta_region"))
+                self._conn.execute(
+                    """
+                    UPDATE proxies SET
+                        google_region = ?,
+                        meta_region = ?,
+                        sent_cn_checked_at = ?
+                    WHERE id = ?
+                    """,
+                    (g, m, ts, pid),
                 )
             self._conn.commit()
 
@@ -1071,6 +1178,7 @@ class ProxyDatabase:
         origin: str = "",
         country: str = "",
         max_latency: int = 0,
+        sent_cn: str = "",
         limit: int = 200,
         offset: int = 0,
         sort: str = "latency_asc",
@@ -1085,6 +1193,7 @@ class ProxyDatabase:
             origin=origin,
             country=country,
             max_latency=max_latency,
+            sent_cn=sent_cn,
         )
         order_map = {
             "default": "CASE status WHEN 'valid' THEN 0 WHEN 'pending' THEN 1 WHEN 'expired' THEN 2 ELSE 3 END, COALESCE(latency_ms, 999999) ASC, id DESC",
@@ -1102,6 +1211,8 @@ class ProxyDatabase:
             "res_desc": "CASE residential_type WHEN 'residential' THEN 0 WHEN 'isp' THEN 1 WHEN 'mobile' THEN 2 WHEN 'datacenter' THEN 3 ELSE 4 END DESC, COALESCE(latency_ms, 999999) ASC, id DESC",
             "exit_asc": "CASE WHEN COALESCE(country_code,'')='' THEN 1 ELSE 0 END, UPPER(COALESCE(country_code,'')) ASC, COALESCE(city,'') ASC, COALESCE(exit_ip,'') ASC, id DESC",
             "exit_desc": "CASE WHEN COALESCE(country_code,'')='' THEN 1 ELSE 0 END, UPPER(COALESCE(country_code,'')) DESC, COALESCE(city,'') DESC, COALESCE(exit_ip,'') DESC, id DESC",
+            "sent_cn_asc": f"CASE ({_SENT_CN_EXPR}) WHEN 'clean' THEN 0 WHEN 'partial' THEN 1 WHEN 'both' THEN 2 ELSE 3 END ASC, COALESCE(latency_ms, 999999) ASC, id DESC",
+            "sent_cn_desc": f"CASE ({_SENT_CN_EXPR}) WHEN 'clean' THEN 0 WHEN 'partial' THEN 1 WHEN 'both' THEN 2 ELSE 3 END DESC, COALESCE(latency_ms, 999999) ASC, id DESC",
             "source_asc": "source_id ASC, COALESCE(latency_ms, 999999) ASC, id DESC",
             "source_desc": "source_id DESC, COALESCE(latency_ms, 999999) ASC, id DESC",
             "recent": "COALESCE(last_checked_at, last_seen_at) DESC, id DESC",
@@ -1117,7 +1228,7 @@ class ProxyDatabase:
                 f"SELECT * FROM proxies {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?",
                 [*params, max(1, min(5000, limit)), max(0, offset)],
             ).fetchall()
-        return [dict(r) for r in rows], total
+        return [_hydrate_proxy_row(r) for r in rows], total
 
     def get_proxy_detail(self, proxy_id: int) -> Optional[dict[str, Any]]:
         with self._lock:
@@ -1128,7 +1239,7 @@ class ProxyDatabase:
                 "SELECT checked_at, ok, latency_ms, exit_ip, anonymity, error FROM probe_history WHERE proxy_id = ? ORDER BY id DESC LIMIT 20",
                 (proxy_id,),
             ).fetchall()
-        d = dict(row)
+        d = _hydrate_proxy_row(row)
         d["history"] = [dict(h) for h in hist]
         return d
 
@@ -1452,6 +1563,9 @@ class ProxyDatabase:
 
     def create_gateway(self, data: dict[str, Any]) -> dict[str, Any]:
         ts = now_iso()
+        exc_sc = str(data.get("exclude_sent_cn") or "").strip().lower()
+        if exc_sc not in ("", "any", "google", "meta", "strict_clean"):
+            exc_sc = ""
         with self._lock:
             cur = self._conn.execute(
                 """
@@ -1459,8 +1573,8 @@ class ProxyDatabase:
                     name, listen_host, listen_port, enabled, mode, origin_filter,
                     protocol_filter, anonymity_filter, residential_filter, country_filter,
                     source_filter, max_latency_ms, max_retries, pinned_proxy_id,
-                    pinned_fallback, rotate_interval_minutes, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    pinned_fallback, rotate_interval_minutes, exclude_sent_cn, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(data.get("name") or f"端口 {data['listen_port']}").strip(),
@@ -1479,6 +1593,7 @@ class ProxyDatabase:
                     int(data["pinned_proxy_id"]) if data.get("pinned_proxy_id") else None,
                     1 if data.get("pinned_fallback") else 0,
                     max(0, int(data.get("rotate_interval_minutes") or 0)),
+                    exc_sc,
                     ts,
                 ),
             )
@@ -1487,6 +1602,9 @@ class ProxyDatabase:
         return self.get_gateway(gid) or {}
 
     def update_gateway(self, gid: int, data: dict[str, Any]) -> Optional[dict[str, Any]]:
+        exc_sc = str(data.get("exclude_sent_cn") or "").strip().lower()
+        if exc_sc not in ("", "any", "google", "meta", "strict_clean"):
+            exc_sc = ""
         with self._lock:
             cur = self._conn.execute(
                 """
@@ -1495,7 +1613,7 @@ class ProxyDatabase:
                     origin_filter = ?, protocol_filter = ?, anonymity_filter = ?,
                     residential_filter = ?, country_filter = ?, source_filter = ?,
                     max_latency_ms = ?, max_retries = ?, pinned_proxy_id = ?,
-                    pinned_fallback = ?, rotate_interval_minutes = ?
+                    pinned_fallback = ?, rotate_interval_minutes = ?, exclude_sent_cn = ?
                 WHERE id = ?
                 """,
                 (
@@ -1514,6 +1632,7 @@ class ProxyDatabase:
                     int(data["pinned_proxy_id"]) if data.get("pinned_proxy_id") else None,
                     1 if data.get("pinned_fallback") else 0,
                     max(0, int(data.get("rotate_interval_minutes") or 0)),
+                    exc_sc,
                     gid,
                 ),
             )
@@ -1537,7 +1656,20 @@ class ProxyDatabase:
             return (cur.rowcount or 0) > 0
 
     def query_gateway_candidates(self, cfg: dict[str, Any]) -> list[dict[str, Any]]:
+        exc_sc = str(cfg.get("exclude_sent_cn") or "").strip().lower()
+        sent_cn_sql = ""
+        if exc_sc == "any":
+            sent_cn_sql = "UPPER(COALESCE(google_region,'')) != 'CN' AND UPPER(COALESCE(meta_region,'')) != 'CN'"
+        elif exc_sc == "google":
+            sent_cn_sql = "UPPER(COALESCE(google_region,'')) != 'CN'"
+        elif exc_sc == "meta":
+            sent_cn_sql = "UPPER(COALESCE(meta_region,'')) != 'CN'"
+        elif exc_sc == "strict_clean":
+            sent_cn_sql = f"({_SENT_CN_EXPR}) = 'clean'"
+
         where = ["status = 'valid'"]
+        if sent_cn_sql:
+            where.append(sent_cn_sql)
         params: list[Any] = []
         if str(cfg.get("mode") or "").lower() == "pinned" and cfg.get("pinned_proxy_id"):
             pin_id = int(cfg["pinned_proxy_id"])
@@ -1547,16 +1679,17 @@ class ProxyDatabase:
                 ).fetchone()
                 if not primary_row:
                     return []
-                primary = dict(primary_row)
+                primary = _hydrate_proxy_row(primary_row)
                 if not cfg.get("pinned_fallback"):
                     return [primary]
                 src_id = str(primary.get("source_id") or "")
                 cc = str(primary.get("country_code") or "").strip().upper()
                 orig = str(primary.get("origin") or "public")
+                backup_extra = f" AND {sent_cn_sql}" if sent_cn_sql else ""
                 backup_rows = self._conn.execute(
-                    """
+                    f"""
                     SELECT * FROM proxies
-                    WHERE id != ? AND status = 'valid'
+                    WHERE id != ? AND status = 'valid'{backup_extra}
                     ORDER BY
                         CASE
                             WHEN source_id = ? AND UPPER(COALESCE(country_code, '')) = ? AND ? != '' THEN 0
@@ -1570,7 +1703,7 @@ class ProxyDatabase:
                     """,
                     (pin_id, src_id, cc, cc, src_id, orig, cc, cc),
                 ).fetchall()
-            return [primary, *[dict(r) for r in backup_rows]]
+            return [primary, *[_hydrate_proxy_row(r) for r in backup_rows]]
 
         origin = str(cfg.get("origin_filter") or "all").lower()
         if origin in ("public", "subscription"):
@@ -1659,7 +1792,8 @@ class ProxyDatabase:
             pinned_sub = self._conn.execute(
                 """
                 SELECT id, source_id, COALESCE(origin,'public') origin, protocol, host, port,
-                       node_name, status, latency_ms, country_code, residential_type
+                       node_name, status, latency_ms, country_code, residential_type,
+                       google_region, meta_region
                 FROM proxies
                 WHERE origin = 'subscription'
                    OR id IN (SELECT pinned_proxy_id FROM gateways WHERE pinned_proxy_id IS NOT NULL)
@@ -1671,7 +1805,8 @@ class ProxyDatabase:
             pinned_pub = self._conn.execute(
                 """
                 SELECT id, source_id, COALESCE(origin,'public') origin, protocol, host, port,
-                       node_name, status, latency_ms, country_code, residential_type
+                       node_name, status, latency_ms, country_code, residential_type,
+                       google_region, meta_region
                 FROM proxies
                 WHERE COALESCE(origin,'public') = 'public' AND status = 'valid'
                 ORDER BY COALESCE(latency_ms, 999999) ASC, id DESC
@@ -1685,7 +1820,7 @@ class ProxyDatabase:
             if pid in seen_pid:
                 continue
             seen_pid.add(pid)
-            pinned_nodes.append(dict(r))
+            pinned_nodes.append(_hydrate_proxy_row(r))
         return {
             "countries": [dict(r) for r in countries],
             "protocols": [dict(r) for r in protocols],

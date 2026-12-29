@@ -17,9 +17,9 @@ from .config import load_config, toggle_source_enabled_in_toml, validate_toml_te
 from .db import ProxyDatabase, LOCAL_TZ
 from .gateways import GatewayManager
 from .mihomo_bridge import MihomoBridge
-from .models import ENCRYPTED_PROTOCOLS, AppSettings, ProbeResult, SourceConfig
+from .models import ENCRYPTED_PROTOCOLS, AppSettings, ProbeResult, SourceConfig, compute_sent_cn_status
 from .notifier import AlertDispatcher, mask_webhook_url, send_notification
-from .prober import enrich_ips_via_ip_api, fetch_local_public_ip, probe_batch
+from .prober import check_sent_cn_batch, check_sent_cn_for_proxy, enrich_ips_via_ip_api, fetch_local_public_ip, probe_batch
 from .sources import fetch_source
 from .subscriptions import (
     extract_banner_meta,
@@ -65,6 +65,10 @@ def export_rows_to_bytes(rows: list[dict[str, Any]], fmt: str) -> tuple[bytes, s
                 "asn": r.get("asn"),
                 "isp": r.get("isp"),
                 "org": r.get("org"),
+                "google_region": r.get("google_region"),
+                "meta_region": r.get("meta_region"),
+                "sent_cn": r.get("sent_cn") or compute_sent_cn_status(r.get("google_region"), r.get("meta_region")),
+                "sent_cn_checked_at": r.get("sent_cn_checked_at"),
                 "last_checked_at": r.get("last_checked_at"),
                 "expires_at": r.get("expires_at"),
             }
@@ -82,6 +86,7 @@ def export_rows_to_bytes(rows: list[dict[str, Any]], fmt: str) -> tuple[bytes, s
             "endpoint", "protocol", "host", "port", "source_id", "status",
             "exit_ip", "latency_ms", "anonymity", "residential_type",
             "country_code", "country_name", "city", "asn", "isp", "org",
+            "google_region", "meta_region", "sent_cn", "sent_cn_checked_at",
             "last_checked_at", "expires_at",
         ])
         for r in rows:
@@ -92,7 +97,11 @@ def export_rows_to_bytes(rows: list[dict[str, Any]], fmt: str) -> tuple[bytes, s
                 r.get("anonymity") or "", r.get("residential_type") or "",
                 r.get("country_code") or "", r.get("country_name") or "",
                 r.get("city") or "", r.get("asn") or "", r.get("isp") or "",
-                r.get("org") or "", r.get("last_checked_at") or "", r.get("expires_at") or "",
+                r.get("org") or "",
+                r.get("google_region") or "", r.get("meta_region") or "",
+                r.get("sent_cn") or compute_sent_cn_status(r.get("google_region"), r.get("meta_region")),
+                r.get("sent_cn_checked_at") or "",
+                r.get("last_checked_at") or "", r.get("expires_at") or "",
             ])
         return (
             ("\ufeff" + buf.getvalue()).encode("utf-8"),
@@ -229,6 +238,26 @@ class PoolManager:
         elif nodes and st.get("running"):
             self.log("INFO", f"Mihomo 边车已同步 {st['node_count']} 个加密订阅节点")
         return st
+
+    # ---------- Probe Options (e.g. optional sent-to-CN check during regular probes) ----------
+    def get_probe_options(self) -> dict[str, Any]:
+        saved = self.db.get_setting("probe_options", {})
+        if not isinstance(saved, dict):
+            saved = {}
+        return {
+            "auto_check_sent_cn": bool(saved.get("auto_check_sent_cn", False)),
+        }
+
+    def save_probe_options(self, raw: dict[str, Any]) -> dict[str, Any]:
+        cfg = self.get_probe_options()
+        if "auto_check_sent_cn" in raw:
+            cfg["auto_check_sent_cn"] = bool(raw.get("auto_check_sent_cn"))
+        self.db.set_setting("probe_options", cfg)
+        self.log(
+            "INFO",
+            f"已更新探测选项：常规测速顺带检测送中 = {'开启' if cfg['auto_check_sent_cn'] else '关闭'}",
+        )
+        return cfg
 
     # ---------- Notification & Auth Settings ----------
     def get_notify_config(self, redact: bool = False) -> dict[str, Any]:
@@ -1216,6 +1245,7 @@ class PoolManager:
                     "mode": self.get_fetch_proxy_config().get("mode", "direct"),
                     "label": self.resolve_fetch_proxy_url(purpose="any")[1],
                 },
+                "probe_options": self.get_probe_options(),
             }
 
     # ---------- Scheduler ----------
@@ -1302,11 +1332,14 @@ class PoolManager:
 
         settings = self.settings
         self._ensure_local_ip_async()
+        auto_cn = bool(self.get_probe_options().get("auto_check_sent_cn"))
 
         loop = asyncio.new_event_loop()
         try:
             cancel_ev = asyncio.Event()
-            results = loop.run_until_complete(probe_batch([row], settings, self._local_ip, cancel_ev))
+            results = loop.run_until_complete(
+                probe_batch([row], settings, self._local_ip, cancel_ev, check_sent_cn=auto_cn)
+            )
         finally:
             loop.close()
 
@@ -1395,6 +1428,65 @@ class PoolManager:
                 msg += f"（另：{'；'.join(busy_msgs)}）"
             return True, msg
         return False, "；".join(busy_msgs) or "未找到可验证的代理"
+
+    def check_sent_cn_single(self, proxy_id: int) -> tuple[bool, str, dict[str, Any]]:
+        """Check Google GL & Meta country_code through a single proxy node immediately."""
+        row = self.db.get_proxy_detail(int(proxy_id))
+        if row is None:
+            return False, "代理不存在", {}
+        if row.get("raw_config") and not row.get("bridge_port"):
+            self.sync_mihomo_bridge()
+            row = self.db.get_proxy_detail(int(proxy_id)) or row
+
+        loop = asyncio.new_event_loop()
+        try:
+            res = loop.run_until_complete(check_sent_cn_for_proxy(row, self.settings))
+        finally:
+            loop.close()
+
+        self.db.update_sent_cn_results([res])
+        fresh = self.db.get_proxy_detail(int(proxy_id)) or row
+        label = fresh.get("node_name") or f"{fresh['protocol']}://{fresh['host']}:{fresh['port']}"
+        g_txt = res.get("google_region") or "未知"
+        m_txt = res.get("meta_region") or "未知"
+        st_map = {"clean": "双正常", "partial": "半送中", "both": "全送中", "unknown": "未知"}
+        st_txt = st_map.get(res.get("sent_cn") or "unknown", "未知")
+        msg = f"送中检测：{label} · Google: {g_txt} / Meta: {m_txt}（{st_txt}）"
+        lvl = "WARN" if res.get("sent_cn") in ("partial", "both") else "INFO"
+        self.log(lvl, msg)
+        return True, msg, {"detail": fresh, "result": res}
+
+    def start_check_sent_cn(self, ids: list[int], scope: str = "selected") -> tuple[bool, str]:
+        clean_ids = list(dict.fromkeys(int(x) for x in ids if int(x) > 0))
+        if not clean_ids:
+            if scope == "valid":
+                rows_all, _ = self.db.query_proxies(status="valid", limit=500)
+                clean_ids = [int(r["id"]) for r in rows_all]
+            if not clean_ids:
+                return False, "没有可检测的节点（请先勾选节点或确保池内有可用节点）"
+        rows = self.db.get_proxies_by_ids(clean_ids)
+        pub_ids = [int(r["id"]) for r in rows if (r.get("origin") or "public") != "subscription"]
+        sub_ids = [int(r["id"]) for r in rows if (r.get("origin") or "public") == "subscription"]
+        started_msgs: list[str] = []
+        busy_msgs: list[str] = []
+        if pub_ids:
+            ok_p, msg_p = self._launch_lane("public", "check_sent_cn", pub_ids, "检测送中(公开池)", len(pub_ids), "准备检测送中")
+            if ok_p:
+                started_msgs.append(f"公开池 {len(pub_ids)} 条")
+            else:
+                busy_msgs.append(msg_p)
+        if sub_ids:
+            ok_s, msg_s = self._launch_lane("sub", "check_sent_cn", sub_ids, "检测送中(订阅)", len(sub_ids), "准备检测送中")
+            if ok_s:
+                started_msgs.append(f"订阅 {len(sub_ids)} 条")
+            else:
+                busy_msgs.append(msg_s)
+        if started_msgs:
+            msg = f"开始检测送中：{' + '.join(started_msgs)}"
+            if busy_msgs:
+                msg += f"（另：{'；'.join(busy_msgs)}）"
+            return True, msg
+        return False, "；".join(busy_msgs) or "未找到可检测的节点"
 
     def start_verify_all(self) -> tuple[bool, str]:
         return self._launch_lane("public", "verify_all", None, "验证全部", 0, "准备验证")
@@ -1518,6 +1610,52 @@ class PoolManager:
             probe_targets = self.db.get_proxies_by_ids(unique_ids)
             self.log("INFO", f"采集完成：新增 {total_ins} 条，更新 {total_upd} 条，准备探测 {len(probe_targets)} 条（并发 {settings.concurrency}）")
 
+        elif mode == "check_sent_cn" and ids:
+            cn_targets = self.db.get_proxies_by_ids(ids)
+            if not cn_targets:
+                return
+            need_bridge = any(r.get("raw_config") and not r.get("bridge_port") for r in cn_targets)
+            if need_bridge:
+                self.sync_mihomo_bridge()
+                cn_targets = self.db.get_proxies_by_ids(ids)
+            self.log("INFO", f"[{label}] 开始检测 {len(cn_targets)} 条节点的 Google / Meta 送中状态（并发 8）")
+            with self._state_lock:
+                ln["phase"] = "检测送中中"
+                ln["done"] = 0
+                ln["total"] = len(cn_targets)
+
+            cnt_map = {"clean": 0, "partial": 0, "both": 0, "unknown": 0}
+
+            def on_cn_batch(chunk: list[dict[str, Any]], done: int, total: int) -> None:
+                self.db.update_sent_cn_results(chunk)
+                for item in chunk:
+                    st = item.get("sent_cn") or "unknown"
+                    cnt_map[st] = cnt_map.get(st, 0) + 1
+                cn_hits = cnt_map["partial"] + cnt_map["both"]
+                with self._state_lock:
+                    ln["done"] = done
+                    ln["total"] = total
+                    ln["phase"] = f"已检测送中 {done}/{total}（正常 {cnt_map['clean']} / 送中 {cn_hits}）"
+
+            await check_sent_cn_batch(
+                cn_targets,
+                settings,
+                cancel_ev,
+                concurrency=8,
+                on_batch_done=on_cn_batch,
+            )
+            summary = (
+                f"送中检测 {ln['done']}/{ln['total']}：双正常 {cnt_map['clean']}，"
+                f"半送中 {cnt_map['partial']}，全送中 {cnt_map['both']}，未知 {cnt_map['unknown']}"
+            )
+            with self._state_lock:
+                ln["last_summary"] = summary
+            if cancel_ev.is_set():
+                self.log("WARN", f"[{label}] 已取消，{summary}")
+            else:
+                self.log("INFO", f"[{label}] 完成：{summary}")
+            return
+
         elif mode == "verify_selected" and ids:
             probe_targets = self.db.get_proxies_by_ids(ids)
             self.log("INFO", f"[{label}] 开始验证 {len(probe_targets)} 条代理")
@@ -1549,7 +1687,15 @@ class PoolManager:
                 ln["total"] = total
                 ln["phase"] = f"已探测 {done}/{total}（可用 {ok_total}）"
 
-        await probe_batch(probe_targets, settings, self._local_ip, cancel_ev, on_batch_done=on_batch)
+        auto_cn = bool(self.get_probe_options().get("auto_check_sent_cn"))
+        await probe_batch(
+            probe_targets,
+            settings,
+            self._local_ip,
+            cancel_ev,
+            on_batch_done=on_batch,
+            check_sent_cn=auto_cn,
+        )
 
         if cancel_ev.is_set():
             self.log("WARN", f"[{label}] 已取消，已完成 {ln['done']}/{ln['total']}（本轮可用 {ok_total}）")

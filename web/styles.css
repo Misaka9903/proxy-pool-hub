@@ -2727,6 +2727,92 @@ code {
   text-align: center;
 }
 
+/* ---------- Sent-to-CN (Google / Meta) Badges & Toolbar ---------- */
+.action-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.toolbar-inline-chk {
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  padding: 0 2px;
+  margin: 0;
+}
+
+.sent-cn-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  align-items: flex-start;
+  min-width: 0;
+}
+
+.sent-cn-regions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: nowrap;
+}
+
+.region-tag {
+  display: inline-flex;
+  align-items: center;
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.region-tag.is-cn {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.region-tag.is-ok {
+  background: var(--ok-soft);
+  border-color: var(--ok-border);
+  color: var(--ok);
+}
+
+.region-tag.is-unk {
+  opacity: 0.72;
+}
+
+.badge-sent-clean {
+  background: var(--ok-soft);
+  border-color: var(--ok-border);
+  color: var(--ok);
+}
+
+.badge-sent-partial {
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+  color: var(--warn);
+}
+
+.badge-sent-both {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.badge-sent-unknown {
+  background: var(--surface-alt);
+  border-color: var(--border);
+  color: var(--text-soft);
+}
+
 /* ---------- Responsive ---------- */
 @media (max-width: 1200px) {
   .kpi-grid {

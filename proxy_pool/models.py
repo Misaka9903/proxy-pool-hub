@@ -9,6 +9,28 @@ VALID_PROTOCOLS = PLAIN_PROTOCOLS + ENCRYPTED_PROTOCOLS
 VALID_STATUSES = ("pending", "valid", "expired", "failed")
 VALID_ANONYMITY = ("elite", "anonymous", "transparent", "unknown")
 VALID_RESIDENTIAL = ("residential", "isp", "mobile", "datacenter", "unknown")
+VALID_SENT_CN = ("clean", "partial", "both", "unknown")
+
+
+def normalize_region_code(code: Optional[str]) -> Optional[str]:
+    if not code:
+        return None
+    s = str(code).strip().upper()
+    if len(s) == 2 and s.isascii() and s.isalpha():
+        return s
+    return None
+
+
+def compute_sent_cn_status(google_region: Optional[str], meta_region: Optional[str]) -> str:
+    g = normalize_region_code(google_region)
+    m = normalize_region_code(meta_region)
+    if g == "CN" and m == "CN":
+        return "both"
+    if g == "CN" or m == "CN":
+        return "partial"
+    if g and m:
+        return "clean"
+    return "unknown"
 
 
 @dataclass
@@ -111,3 +133,6 @@ class ProbeResult:
     anonymity: str = "unknown"
     error: Optional[str] = None
     geo: Optional[dict] = None
+    google_region: Optional[str] = None
+    meta_region: Optional[str] = None
+    sent_cn_checked: bool = False
