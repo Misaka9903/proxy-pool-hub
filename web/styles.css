@@ -2369,6 +2369,12 @@ code {
   width: 720px;
 }
 
+.modal-xl {
+  width: 960px;
+  max-width: 94vw;
+  max-height: 88vh;
+}
+
 .modal-header {
   display: flex;
   align-items: center;
@@ -2458,6 +2464,218 @@ code {
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
   max-width: 90vw;
   text-align: center;
+}
+
+/* ---------- Subscription Quota Cards & Detail Drawer ---------- */
+.sub-name-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--primary);
+  cursor: pointer;
+  text-align: left;
+}
+
+.sub-name-btn:hover {
+  text-decoration: underline;
+}
+
+.sub-meta-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.sub-meta-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.sub-meta-pill.is-ok {
+  background: var(--ok-soft);
+  border-color: var(--ok-border);
+  color: var(--ok);
+}
+
+.sub-meta-pill.is-warn {
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+  color: var(--warn);
+}
+
+.sub-meta-pill.is-danger {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.sub-meta-pill.is-indigo {
+  background: var(--primary-soft);
+  border-color: rgba(80, 70, 229, 0.25);
+  color: var(--primary);
+}
+
+.sub-quota-wrap {
+  margin-top: 7px;
+  max-width: 460px;
+}
+
+.sub-quota-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sub-quota-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.sub-quota-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ok);
+  transition: width 0.25s ease;
+}
+
+.sub-quota-fill.is-warn {
+  background: var(--warn);
+}
+
+.sub-quota-fill.is-danger {
+  background: var(--danger);
+}
+
+.sub-modal-body {
+  flex: 1;
+  min-height: 0;
+  padding: 14px 16px;
+}
+
+.sub-modal-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.sub-modal-left {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.sub-modal-right {
+  min-width: 0;
+}
+
+.sub-modal-right .sub-node-list {
+  max-height: 520px;
+}
+
+@media (max-width: 860px) {
+  .sub-modal-grid {
+    grid-template-columns: 1fr;
+  }
+  .sub-modal-right .sub-node-list {
+    max-height: 360px;
+  }
+}
+
+.sub-drawer {
+  width: 600px;
+  max-width: 96vw;
+}
+
+.sub-drawer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sub-drawer-section {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: var(--surface-alt);
+}
+
+.sub-sec-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+  margin-bottom: 8px;
+}
+
+.sub-node-list {
+  max-height: 360px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.sub-node-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.sub-node-row:last-child {
+  border-bottom: none;
+}
+
+.sub-node-main {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.sub-node-name {
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sub-node-meta {
+  font-size: 11px;
+  color: var(--text-soft);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.sub-blocked-chip {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger);
 }
 
 /* ---------- Settings & Optional Login Overlay ---------- */

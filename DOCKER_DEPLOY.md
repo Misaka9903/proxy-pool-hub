@@ -7,13 +7,9 @@
 镜像支持 `linux/amd64`（使用 `amd64-compatible`，兼容无 AVX2 的老款 x86 CPU）与 `linux/arm64`：
 
 - `ghcr.io/niyouqianma/proxy-pool-hub:latest`
-- `ghcr.io/niyouqianma/proxy-pool-hub:0.1.0`
+- `ghcr.io/niyouqianma/proxy-pool-hub:0.2.1`
 
-因为当前仓库为 **Private**，首次拉取镜像前需先登录 GHCR（使用带 `read:packages` 权限的 GitHub Token）：
-
-```bash
-echo "<GITHUB_PAT>" | docker login ghcr.io -u niyouqianma --password-stdin
-```
+当前仓库与 GHCR 镜像均已设为 **Public**，无需登录即可直接拉取镜像。
 
 然后使用仓库里的 `docker-compose.yml`（请将示例 IP 改为你实际空闲 IP）启动：
 

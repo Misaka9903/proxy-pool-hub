@@ -6,6 +6,7 @@ import json
 import re
 import ssl
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import parse_qs, unquote, urlparse
@@ -570,13 +571,139 @@ def _is_info_banner_node(name: str) -> bool:
     return any(kw in s for kw in _INFO_NODE_KEYWORDS)
 
 
+def _split_kw_list(raw: Any) -> list[str]:
+    if isinstance(raw, list):
+        items = [str(x).strip() for x in raw]
+    else:
+        items = re.split(r"[,，;\n\r]+", str(raw or ""))
+    out: list[str] = []
+    seen: set[str] = set()
+    for it in items:
+        s = it.strip()
+        if s and s.lower() not in seen:
+            seen.add(s.lower())
+            out.append(s)
+    return out
+
+
+def normalize_filter_rules(raw: dict[str, Any] | None) -> dict[str, Any]:
+    d = raw if isinstance(raw, dict) else {}
+    inc_raw = d.get("include_keywords", "")
+    exc_raw = d.get("exclude_keywords", "")
+    inc_list = _split_kw_list(inc_raw)
+    exc_list = _split_kw_list(exc_raw)
+    protos = [x.lower() for x in _split_kw_list(d.get("protocols", []))]
+    excluded_names_raw = d.get("excluded_node_names", [])
+    excluded_names: list[str] = []
+    seen_ex: set[str] = set()
+    if isinstance(excluded_names_raw, list):
+        for n in excluded_names_raw:
+            s = str(n or "").strip()
+            if s and s not in seen_ex:
+                seen_ex.add(s)
+                excluded_names.append(s)
+    return {
+        "skip_info_nodes": bool(d.get("skip_info_nodes", True)),
+        "include_keywords": ", ".join(inc_list),
+        "exclude_keywords": ", ".join(exc_list),
+        "exclude_regex": str(d.get("exclude_regex") or "").strip(),
+        "protocols": protos,
+        "excluded_node_names": excluded_names,
+    }
+
+
+def should_keep_node(node_name: str, protocol: str, rules: dict[str, Any] | None) -> tuple[bool, str]:
+    r = normalize_filter_rules(rules)
+    name = (node_name or "").strip()
+    name_l = name.lower()
+    proto_l = (protocol or "").strip().lower()
+    if r["skip_info_nodes"] and _is_info_banner_node(name):
+        return False, "info_node"
+    if name and name in r["excluded_node_names"]:
+        return False, "excluded_node"
+    if r["protocols"] and proto_l not in r["protocols"]:
+        return False, "protocol"
+    inc_kws = _split_kw_list(r["include_keywords"])
+    if inc_kws and not any(kw.lower() in name_l for kw in inc_kws):
+        return False, "include_miss"
+    exc_kws = _split_kw_list(r["exclude_keywords"])
+    if exc_kws and any(kw.lower() in name_l for kw in exc_kws):
+        return False, "exclude_kw"
+    rx_str = r["exclude_regex"]
+    if rx_str:
+        try:
+            if re.search(rx_str, name, re.IGNORECASE):
+                return False, "exclude_regex"
+        except re.error:
+            pass
+    return True, ""
+
+
+def parse_subscription_userinfo(header_val: str) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if not header_val:
+        return out
+    for part in re.split(r"[;\s,]+", str(header_val).strip()):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        k = k.strip().lower()
+        v = v.strip()
+        try:
+            num = int(float(v))
+        except ValueError:
+            continue
+        if k == "upload" and num >= 0:
+            out["upload_bytes"] = num
+        elif k == "download" and num >= 0:
+            out["download_bytes"] = num
+        elif k == "total" and num >= 0:
+            out["total_bytes"] = num
+        elif k == "expire" and num > 0:
+            out["expire_ts"] = num
+    return out
+
+
+def extract_banner_meta(info_notes: list[str]) -> dict[str, Any]:
+    meta: dict[str, Any] = {}
+    cleaned = [str(n).strip() for n in info_notes if str(n).strip()]
+    if cleaned:
+        meta["info_notes"] = cleaned[:10]
+    for note in cleaned:
+        if "剩余流量" in note and "remaining_text" not in meta:
+            m = re.search(r"([0-9]+(?:\.[0-9]+)?\s*(?:TB|GB|MB|KB|TiB|GiB|MiB|B))", note, re.IGNORECASE)
+            if m:
+                meta["remaining_text"] = m.group(1).strip()
+        if ("到期" in note or "过期" in note) and "expire_date" not in meta:
+            m = re.search(r"(\d{4}[-/年]\d{1,2}[-/月]\d{1,2})", note)
+            if m:
+                raw_d = m.group(1).replace("年", "-").replace("月", "-").replace("/", "-")
+                try:
+                    dt = datetime.strptime(raw_d, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+                    meta["expire_date"] = dt.strftime("%Y-%m-%d")
+                    meta["expire_ts"] = int(dt.timestamp())
+                except ValueError:
+                    pass
+        if "重置" in note and "reset_days" not in meta:
+            m = re.search(r"(\d+)\s*天", note)
+            if m:
+                meta["reset_days"] = int(m.group(1))
+    return meta
+
+
 def parse_subscription_content(
-    content: str, source_id: str, skip_info_nodes: bool = True
+    content: str,
+    source_id: str,
+    skip_info_nodes: bool = True,
+    filter_rules: dict[str, Any] | None = None,
+    info_notes_out: list[str] | None = None,
 ) -> tuple[list[ProxyCandidate], int, dict[str, int]]:
     """Parse Clash/Mihomo YAML, Base64 URI lists, or plain URI lists."""
     text = (content or "").lstrip("\ufeff").strip()
     if not text:
         return [], 0, {"empty": 1}
+
+    eff_rules = normalize_filter_rules(filter_rules if filter_rules is not None else {"skip_info_nodes": skip_info_nodes})
 
     # 1. Try Base64 decode if applicable
     decoded = _b64_decode_text(text)
@@ -587,13 +714,19 @@ def parse_subscription_content(
     seen: set[tuple[str, str, int, str]] = set()
     rej: dict[str, int] = {}
     fetched = 0
+    notes_seen: set[str] = set()
 
     def push(c: Optional[ProxyCandidate]) -> None:
         if c is None:
             rej["invalid"] = rej.get("invalid", 0) + 1
             return
-        if skip_info_nodes and _is_info_banner_node(c.node_name or ""):
-            rej["info_node"] = rej.get("info_node", 0) + 1
+        nm = (c.node_name or "").strip()
+        if _is_info_banner_node(nm) and info_notes_out is not None and nm not in notes_seen:
+            notes_seen.add(nm)
+            info_notes_out.append(nm)
+        keep, reason = should_keep_node(nm, c.protocol, eff_rules)
+        if not keep:
+            rej[reason] = rej.get(reason, 0) + 1
             return
         # Subscription nodes may share server:port with different UUID/path/name
         key = (c.protocol, c.host, c.port, c.node_name or "")
@@ -646,7 +779,33 @@ def parse_subscription_content(
     return accepted, fetched, rej
 
 
-def fetch_subscription_url(url: str, timeout: float = 20.0, proxy_url: str | None = None) -> str:
+def _extract_response_meta(headers: Any) -> dict[str, Any]:
+    meta: dict[str, Any] = {}
+    if not headers:
+        return meta
+    uinfo = headers.get("Subscription-Userinfo") or headers.get("subscription-userinfo") or ""
+    if uinfo:
+        meta.update(parse_subscription_userinfo(str(uinfo)))
+    web_url = (headers.get("Profile-Web-Page-Url") or headers.get("profile-web-page-url") or "").strip()
+    if web_url:
+        meta["web_page_url"] = web_url
+    upd_iv = (headers.get("Profile-Update-Interval") or headers.get("profile-update-interval") or "").strip()
+    if upd_iv.isdigit():
+        meta["profile_update_interval_hours"] = int(upd_iv)
+    title = (headers.get("Profile-Title") or headers.get("profile-title") or "").strip()
+    if title:
+        if title.lower().startswith("base64:"):
+            try:
+                title = base64.b64decode(title.split(":", 1)[1].strip()).decode("utf-8", "replace").strip()
+            except Exception:
+                pass
+        meta["profile_title"] = title[:80]
+    return meta
+
+
+def fetch_subscription_url_with_meta(
+    url: str, timeout: float = 20.0, proxy_url: str | None = None
+) -> tuple[str, dict[str, Any]]:
     req = urllib.request.Request(
         url,
         headers={
@@ -663,11 +822,15 @@ def fetch_subscription_url(url: str, timeout: float = 20.0, proxy_url: str | Non
         with opener.open(req, timeout=timeout) as resp:
             data = resp.read()
             encoding = resp.headers.get_content_charset() or "utf-8"
-            return data.decode(encoding, errors="replace")
+            return data.decode(encoding, errors="replace"), _extract_response_meta(resp.headers)
     with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
         data = resp.read()
         encoding = resp.headers.get_content_charset() or "utf-8"
-        return data.decode(encoding, errors="replace")
+        return data.decode(encoding, errors="replace"), _extract_response_meta(resp.headers)
+
+
+def fetch_subscription_url(url: str, timeout: float = 20.0, proxy_url: str | None = None) -> str:
+    return fetch_subscription_url_with_meta(url, timeout=timeout, proxy_url=proxy_url)[0]
 
 
 def fetch_subscription_source(

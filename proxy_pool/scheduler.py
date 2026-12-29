@@ -21,7 +21,14 @@ from .models import ENCRYPTED_PROTOCOLS, AppSettings, ProbeResult, SourceConfig
 from .notifier import AlertDispatcher, mask_webhook_url, send_notification
 from .prober import enrich_ips_via_ip_api, fetch_local_public_ip, probe_batch
 from .sources import fetch_source
-from .subscriptions import fetch_subscription_source, fetch_subscription_url, parse_subscription_content
+from .subscriptions import (
+    extract_banner_meta,
+    fetch_subscription_source,
+    fetch_subscription_url_with_meta,
+    normalize_filter_rules,
+    parse_subscription_content,
+    should_keep_node,
+)
 
 
 def format_proxy_endpoint(row: dict[str, Any]) -> str:
@@ -130,6 +137,7 @@ class PoolManager:
             "sub": self._new_lane_state(),
         }
         self._local_ip: Optional[str] = None
+        self._local_ip_fetching = False
 
         # Scheduler state
         self._scheduler_enabled = self.settings.auto_start_scheduler
@@ -154,8 +162,28 @@ class PoolManager:
 
         self.sync_mihomo_bridge()
         self.gateways.start_enabled_from_db()
+        self._ensure_local_ip_async()
 
         self.log("INFO", f"代理池服务已启动，共加载 {len(self.sources)} 个来源（{sum(1 for s in self.sources if s.collectible)} 个可采集）")
+
+    def _ensure_local_ip_async(self) -> None:
+        with self._state_lock:
+            if self._local_ip or self._local_ip_fetching:
+                return
+            self._local_ip_fetching = True
+
+        def _worker() -> None:
+            try:
+                lip = fetch_local_public_ip(4.0)
+                if lip:
+                    with self._state_lock:
+                        self._local_ip = lip
+                    self.log("INFO", f"已获取本机出口 IP（仅用于本地匿名度对比）: {lip}")
+            finally:
+                with self._state_lock:
+                    self._local_ip_fetching = False
+
+        threading.Thread(target=_worker, name="local-ip-prewarm", daemon=True).start()
 
     @staticmethod
     def _new_lane_state() -> dict[str, Any]:
@@ -756,13 +784,17 @@ class PoolManager:
                 clean_name = self._guess_content_name(content) if content else datetime.now(LOCAL_TZ).strftime("订阅-%m%d-%H%M")
         source_id = f"sub:{clean_name}"
         _, existing_total = self.db.query_proxies(source=source_id, limit=1)
+        existing_sub_obj = next((s for s in self.db.list_subscriptions() if s["name"] == clean_name), None)
+        filter_rules = existing_sub_obj.get("filter_rules") if existing_sub_obj else None
+        http_meta: dict[str, Any] = {}
+        info_notes: list[str] = []
         try:
             if not content and clean_url:
                 candidates = self.resolve_fetch_proxy_candidates(purpose="subscriptions", target_sub_name=clean_name)
                 last_exc: Optional[Exception] = None
                 for idx_c, (fp_url, fp_label) in enumerate(candidates):
                     try:
-                        content = fetch_subscription_url(clean_url, timeout=20.0, proxy_url=fp_url)
+                        content, http_meta = fetch_subscription_url_with_meta(clean_url, timeout=20.0, proxy_url=fp_url)
                         if idx_c > 0:
                             self.log("INFO", f"订阅 [{clean_name}] 已通过 [{fp_label}] 拉取成功")
                         break
@@ -772,28 +804,48 @@ class PoolManager:
                             self.log("WARN", f"订阅 [{clean_name}] 经 [{fp_label}] 拉取失败，尝试下一备援通道")
                 if not content and last_exc is not None:
                     raise last_exc
-            cands, fetched, rej = parse_subscription_content(content, source_id)
+            cands, fetched, rej = parse_subscription_content(
+                content, source_id, filter_rules=filter_rules, info_notes_out=info_notes
+            )
+            banner_meta = extract_banner_meta(info_notes)
+            merged_meta: dict[str, Any] = {**banner_meta, **http_meta}
+            if info_notes and "info_notes" not in merged_meta:
+                merged_meta["info_notes"] = info_notes[:10]
+            filtered_cnt = sum(v for k, v in rej.items() if k not in ("invalid", "dup"))
+            merged_meta["last_filtered_count"] = filtered_cnt
+            merged_meta["last_filter_detail"] = rej
+
             if not cands:
                 reason = f"未解析出有效节点 (fetched={fetched}, rej={rej})"
                 if existing_total > 0:
                     err_msg = f"已保留原有 {existing_total} 个节点不覆盖 · {reason}"
-                    existing_sub = next((s for s in self.db.list_subscriptions() if s["name"] == clean_name), None)
-                    if existing_sub:
-                        self.db.record_subscription_result(int(existing_sub["id"]), False, existing_total, err_msg)
+                    if existing_sub_obj:
+                        self.db.update_subscription_meta(int(existing_sub_obj["id"]), merged_meta)
+                        self.db.record_subscription_result(int(existing_sub_obj["id"]), False, existing_total, err_msg)
                     else:
                         sub = self.db.upsert_subscription(clean_name, clean_url, enabled=True)
+                        self.db.update_subscription_meta(int(sub["id"]), merged_meta)
                         self.db.record_subscription_result(int(sub["id"]), False, existing_total, err_msg)
                     self.log("WARN", f"订阅 [{clean_name}] {err_msg}")
                     return False, f"刷新失败，已保留旧节点（{existing_total} 条）：{reason}", {"preserved_count": existing_total}
                 sub = self.db.upsert_subscription(clean_name, clean_url, enabled=True)
+                self.db.update_subscription_meta(int(sub["id"]), merged_meta)
                 self.db.record_subscription_result(int(sub["id"]), False, 0, reason)
                 return False, f"未解析出有效节点（读取 {fetched} 条，拒绝 {rej}）", {"preserved_count": 0}
             sub = self.db.upsert_subscription(clean_name, clean_url, enabled=True)
+            self.db.update_subscription_meta(int(sub["id"]), merged_meta)
             ins, upd, ids = self.db.upsert_candidates(cands)
+            removed = self.db.delete_subscription_nodes_not_in(source_id, ids)
             self.db.record_subscription_result(int(sub["id"]), True, len(cands), None)
             bridge_st = self.sync_mihomo_bridge() if _sync_bridge else self.bridge.status()
             enc_cnt = sum(1 for c in cands if c.protocol in ENCRYPTED_PROTOCOLS)
-            msg = f"订阅 [{clean_name}] 导入成功：解析 {len(cands)} 条（新增 {ins} / 更新 {upd}，其中加密节点 {enc_cnt} 条）"
+            extra_parts = []
+            if filtered_cnt > 0:
+                extra_parts.append(f"过滤 {filtered_cnt}")
+            if removed > 0:
+                extra_parts.append(f"移除失效/被过滤 {removed}")
+            extra_str = f"，{'，'.join(extra_parts)}" if extra_parts else ""
+            msg = f"订阅 [{clean_name}] 导入成功：保留 {len(cands)} 条（新增 {ins} / 更新 {upd}{extra_str}）"
             self.log("INFO", msg)
             if _sync_bridge and enc_cnt > 0 and not bridge_st.get("available"):
                 self.log("WARN", "未检测到 mihomo.exe，加密节点暂时无法测速或转发")
@@ -806,6 +858,8 @@ class PoolManager:
                 "count": len(cands),
                 "inserted": ins,
                 "updated": upd,
+                "removed": removed,
+                "filtered": filtered_cnt,
                 "encrypted": enc_cnt,
                 "ids": ids,
                 "bridge": bridge_st,
@@ -840,6 +894,77 @@ class PoolManager:
         if not sub.get("url"):
             return False, "该订阅是粘贴导入的静态内容，没有可刷新的 URL", {}
         return self.import_subscription(sub["name"], url=sub["url"], auto_probe=auto_probe)
+
+    def get_subscription_detail(self, sub_id: int) -> Optional[dict[str, Any]]:
+        sub = self.db.get_subscription(sub_id)
+        if not sub:
+            return None
+        nodes, _ = self.db.query_proxies(source=sub["source_id"], limit=500, sort="latency_asc")
+        protos = sorted({str(n.get("protocol") or "").lower() for n in nodes if n.get("protocol")})
+        return {
+            "subscription": sub,
+            "nodes": nodes,
+            "protocols": protos,
+        }
+
+    def save_subscription_filter_rules(
+        self, sub_id: int, rules_raw: dict[str, Any], reapply_refresh: bool = False
+    ) -> tuple[bool, str, dict[str, Any]]:
+        sub = self.db.get_subscription(sub_id)
+        if not sub:
+            return False, "订阅不存在", {}
+        norm = normalize_filter_rules(rules_raw)
+        self.db.update_subscription_filter_rules(sub_id, norm)
+        if reapply_refresh and sub.get("url"):
+            ok, msg, _ = self.refresh_subscription(sub_id, auto_probe=False)
+            detail = self.get_subscription_detail(sub_id) or {}
+            return ok, msg, detail
+        # Apply rules immediately against currently stored DB nodes
+        rows, _ = self.db.query_proxies(source=sub["source_id"], limit=1000)
+        to_del: list[int] = []
+        for r in rows:
+            keep, _reason = should_keep_node(r.get("node_name") or "", r.get("protocol") or "", norm)
+            if not keep:
+                to_del.append(int(r["id"]))
+        removed = self.db.delete_proxies_by_ids(to_del) if to_del else 0
+        if removed > 0:
+            self.sync_mihomo_bridge()
+        msg = (
+            f"过滤规则已保存，并从当前订阅移除 {removed} 个匹配节点"
+            if removed > 0
+            else "过滤规则已保存（当前节点均符合条件，下次更新订阅自动生效）"
+        )
+        self.log("INFO", f"订阅 [{sub['name']}] {msg}")
+        return True, msg, self.get_subscription_detail(sub_id) or {}
+
+    def toggle_subscription_node_block(
+        self, sub_id: int, node_name: str, blocked: bool
+    ) -> tuple[bool, str, dict[str, Any]]:
+        sub = self.db.get_subscription(sub_id)
+        if not sub:
+            return False, "订阅不存在", {}
+        nm = str(node_name or "").strip()
+        if not nm:
+            return False, "节点名称为空", {}
+        rules = normalize_filter_rules(sub.get("filter_rules"))
+        ex = list(rules["excluded_node_names"])
+        if blocked:
+            if nm not in ex:
+                ex.append(nm)
+        else:
+            ex = [x for x in ex if x != nm]
+        rules["excluded_node_names"] = ex
+        self.db.update_subscription_filter_rules(sub_id, rules)
+        removed = 0
+        if blocked:
+            rows, _ = self.db.query_proxies(source=sub["source_id"], limit=1000)
+            to_del = [int(r["id"]) for r in rows if str(r.get("node_name") or "").strip() == nm]
+            removed = self.db.delete_proxies_by_ids(to_del) if to_del else 0
+            if removed > 0:
+                self.sync_mihomo_bridge()
+        msg = f"已屏蔽节点 [{nm}]（移除 {removed} 条，下次更新不再导回）" if blocked else f"已恢复节点 [{nm}]（点击「保存并重新拉取订阅」即可重新导回）"
+        self.log("INFO", f"订阅 [{sub['name']}] {msg}")
+        return True, msg, self.get_subscription_detail(sub_id) or {}
 
     def get_sub_schedule_config(self) -> dict[str, int]:
         default = {"probe_interval_minutes": 60, "update_interval_hours": 24}
@@ -920,14 +1045,14 @@ class PoolManager:
         return ok_cnt > 0, msg, {"ok_subs": ok_cnt, "total_subs": len(subs), "count": total_nodes, "preserved_subs": preserved_cnt}
 
     def clear_failed_proxies(
-        self, origin: str = "public", source: str = "", include_expired: bool = True
+        self, origin: str = "public", source: str = "", include_expired: bool = True, include_pending: bool = False
     ) -> tuple[int, str]:
         orig = origin if origin in ("public", "subscription", "all") else "public"
         src = source.strip()
         if src.startswith("sub:"):
             orig = "subscription"
-        bd = self.db.count_stale_breakdown(origin=orig, source=src, include_expired=include_expired)
-        deleted = self.db.delete_failed_proxies(origin=orig, source=src, include_expired=include_expired)
+        bd = self.db.count_stale_breakdown(origin=orig, source=src, include_expired=include_expired, include_pending=include_pending)
+        deleted = self.db.delete_failed_proxies(origin=orig, source=src, include_expired=include_expired, include_pending=include_pending)
         if deleted > 0 and orig in ("subscription", "all"):
             self.sync_mihomo_bridge()
         scope_label = (
@@ -935,8 +1060,12 @@ class PoolManager:
             else ("公开池" if orig == "public" else ("订阅节点" if orig == "subscription" else "全部"))
         )
         if deleted > 0:
-            detail = f"已失效 {bd['failed']} + 已过期 {bd['expired']}" if include_expired else f"已失效 {bd['failed']}"
-            msg = f"已清理 {deleted} 条节点（{detail}，范围：{scope_label}）"
+            parts = [f"已失效 {bd['failed']}"]
+            if include_expired:
+                parts.append(f"已过期 {bd['expired']}")
+            if include_pending:
+                parts.append(f"待验证 {bd['pending']}")
+            msg = f"已清理 {deleted} 条节点（{' + '.join(parts)}，范围：{scope_label}）"
         else:
             msg = f"当前范围（{scope_label}）没有可清理的失效/过期节点"
         self.log("INFO", msg)
@@ -1172,10 +1301,7 @@ class PoolManager:
             row = self.db.get_proxy_detail(int(proxy_id)) or row
 
         settings = self.settings
-        if not self._local_ip:
-            lip = fetch_local_public_ip(4.0)
-            if lip:
-                self._local_ip = lip
+        self._ensure_local_ip_async()
 
         loop = asyncio.new_event_loop()
         try:
@@ -1309,12 +1435,8 @@ class PoolManager:
         loop = asyncio.get_running_loop()
         ln = self._lanes[lane]
 
-        # Fetch local public IP once for anonymity classification
-        if not self._local_ip:
-            lip = await loop.run_in_executor(None, fetch_local_public_ip, 5.0)
-            if lip:
-                self._local_ip = lip
-                self.log("INFO", f"已获取本机出口 IP（仅用于本地匿名度对比）: {lip}")
+        # Never block probing on local public IP lookup; warm it concurrently in background
+        self._ensure_local_ip_async()
 
         probe_targets: list[dict[str, Any]] = []
 

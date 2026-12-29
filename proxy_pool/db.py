@@ -272,6 +272,18 @@ class ProxyDatabase:
             self._conn.execute("ALTER TABLE gateways ADD COLUMN rotate_interval_minutes INTEGER NOT NULL DEFAULT 0")
         if "pinned_fallback" not in gw_cols:
             self._conn.execute("ALTER TABLE gateways ADD COLUMN pinned_fallback INTEGER NOT NULL DEFAULT 0")
+        # Safe migrations for subscriptions quota/expiry metadata & filter rules
+        sub_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(subscriptions)").fetchall()}
+        for col_name, col_ddl in (
+            ("upload_bytes", "INTEGER"),
+            ("download_bytes", "INTEGER"),
+            ("total_bytes", "INTEGER"),
+            ("expire_ts", "INTEGER"),
+            ("meta_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("filter_rules", "TEXT NOT NULL DEFAULT '{}'"),
+        ):
+            if col_name not in sub_cols:
+                self._conn.execute(f"ALTER TABLE subscriptions ADD COLUMN {col_name} {col_ddl}")
         self._conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_proxies_public ON proxies(protocol, host, port) WHERE COALESCE(origin, 'public') = 'public'"
         )
@@ -514,24 +526,129 @@ class ProxyDatabase:
                 }
         return out
 
-    def get_chip_summary(self) -> dict[str, Any]:
+    def _build_proxy_where(
+        self,
+        q: str = "",
+        protocol: str = "",
+        status: str = "",
+        anonymity: str = "",
+        residential: str = "",
+        source: str = "",
+        origin: str = "",
+        country: str = "",
+        max_latency: int = 0,
+    ) -> tuple[str, list[Any]]:
+        def _split_csv(val: str, transform) -> list[str]:
+            out: list[str] = []
+            seen: set[str] = set()
+            for part in str(val or "").split(","):
+                item = transform(part.strip())
+                if item and item not in seen:
+                    seen.add(item)
+                    out.append(item)
+            return out
+
+        where: list[str] = []
+        params: list[Any] = []
+        if q:
+            like = f"%{q.strip()}%"
+            where.append(
+                "(host LIKE ? OR CAST(port AS TEXT) LIKE ? OR source_id LIKE ? OR COALESCE(node_name,'') LIKE ? OR COALESCE(exit_ip,'') LIKE ? OR COALESCE(country_name,'') LIKE ? OR COALESCE(country_code,'') LIKE ? OR COALESCE(city,'') LIKE ? OR COALESCE(org,'') LIKE ? OR COALESCE(notes,'') LIKE ?)"
+            )
+            params.extend([like] * 10)
+        protos = _split_csv(protocol, str.lower)
+        if protos:
+            where.append(f"protocol IN ({','.join('?' for _ in protos)})")
+            params.extend(protos)
+        statuses = _split_csv(status, str.lower)
+        if statuses:
+            where.append(f"status IN ({','.join('?' for _ in statuses)})")
+            params.extend(statuses)
+        anons = _split_csv(anonymity, str.lower)
+        if anons:
+            where.append(f"anonymity IN ({','.join('?' for _ in anons)})")
+            params.extend(anons)
+        res_raw = _split_csv(residential, str.lower)
+        if res_raw:
+            res_vals: list[str] = []
+            for rv in res_raw:
+                if rv == "residential_any":
+                    for sub in ("residential", "isp", "mobile"):
+                        if sub not in res_vals:
+                            res_vals.append(sub)
+                elif rv not in res_vals:
+                    res_vals.append(rv)
+            where.append(f"residential_type IN ({','.join('?' for _ in res_vals)})")
+            params.extend(res_vals)
+        srcs = _split_csv(source, lambda s: s)
+        if srcs:
+            where.append(f"source_id IN ({','.join('?' for _ in srcs)})")
+            params.extend(srcs)
+        if origin in ("public", "subscription"):
+            where.append("COALESCE(origin, 'public') = ?")
+            params.append(origin)
+        countries = _split_csv(country, str.upper)
+        if countries:
+            where.append(f"UPPER(COALESCE(country_code, '')) IN ({','.join('?' for _ in countries)})")
+            params.extend(countries)
+        try:
+            max_lat = int(max_latency or 0)
+        except (TypeError, ValueError):
+            max_lat = 0
+        if max_lat > 0:
+            where.append("latency_ms IS NOT NULL AND latency_ms <= ?")
+            params.append(max_lat)
+
+        where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+        return where_sql, params
+
+    def get_chip_summary(
+        self,
+        q: str = "",
+        protocol: str = "",
+        status: str = "",
+        anonymity: str = "",
+        residential: str = "",
+        source: str = "",
+        origin: str = "",
+        country: str = "",
+        max_latency: int = 0,
+    ) -> dict[str, Any]:
+        # Faceted counts:
+        # - origins stay global so the top bar always lets you switch between all sources/subscriptions
+        # - protocols apply all active filters EXCEPT protocol
+        # - countries apply all active filters EXCEPT country
+        proto_where, proto_params = self._build_proxy_where(
+            q=q, protocol="", status=status, anonymity=anonymity, residential=residential,
+            source=source, origin=origin, country=country, max_latency=max_latency,
+        )
+        c_where_raw, c_params = self._build_proxy_where(
+            q=q, protocol=protocol, status=status, anonymity=anonymity, residential=residential,
+            source=source, origin=origin, country="", max_latency=max_latency,
+        )
+        if c_where_raw:
+            country_where = f"{c_where_raw} AND country_code IS NOT NULL AND country_code != ''"
+        else:
+            country_where = "WHERE country_code IS NOT NULL AND country_code != ''"
         with self._lock:
             origin_rows = self._conn.execute(
                 "SELECT COALESCE(origin,'public') origin, COUNT(*) total, SUM(CASE WHEN status='valid' THEN 1 ELSE 0 END) valid FROM proxies GROUP BY COALESCE(origin,'public')"
             ).fetchall()
             proto_rows = self._conn.execute(
-                "SELECT protocol, COUNT(*) total, SUM(CASE WHEN status='valid' THEN 1 ELSE 0 END) valid FROM proxies GROUP BY protocol ORDER BY total DESC"
+                f"SELECT protocol, COUNT(*) total, SUM(CASE WHEN status='valid' THEN 1 ELSE 0 END) valid FROM proxies {proto_where} GROUP BY protocol ORDER BY total DESC",
+                proto_params,
             ).fetchall()
             country_rows = self._conn.execute(
-                """
+                f"""
                 SELECT UPPER(country_code) cc, MAX(COALESCE(country_name,'')) cn,
                        COUNT(*) total, SUM(CASE WHEN status='valid' THEN 1 ELSE 0 END) valid
                 FROM proxies
-                WHERE country_code IS NOT NULL AND country_code != ''
+                {country_where}
                 GROUP BY UPPER(country_code)
                 ORDER BY valid DESC, total DESC
                 LIMIT 30
-                """
+                """,
+                c_params,
             ).fetchall()
         origins = {r["origin"]: {"total": int(r["total"] or 0), "valid": int(r["valid"] or 0)} for r in origin_rows}
         protocols = [
@@ -958,68 +1075,17 @@ class ProxyDatabase:
         offset: int = 0,
         sort: str = "latency_asc",
     ) -> tuple[list[dict[str, Any]], int]:
-        def _split_csv(val: str, transform) -> list[str]:
-            out: list[str] = []
-            seen: set[str] = set()
-            for part in str(val or "").split(","):
-                item = transform(part.strip())
-                if item and item not in seen:
-                    seen.add(item)
-                    out.append(item)
-            return out
-
-        where: list[str] = []
-        params: list[Any] = []
-        if q:
-            like = f"%{q.strip()}%"
-            where.append(
-                "(host LIKE ? OR CAST(port AS TEXT) LIKE ? OR source_id LIKE ? OR COALESCE(node_name,'') LIKE ? OR COALESCE(exit_ip,'') LIKE ? OR COALESCE(country_name,'') LIKE ? OR COALESCE(country_code,'') LIKE ? OR COALESCE(city,'') LIKE ? OR COALESCE(org,'') LIKE ? OR COALESCE(notes,'') LIKE ?)"
-            )
-            params.extend([like] * 10)
-        protos = _split_csv(protocol, str.lower)
-        if protos:
-            where.append(f"protocol IN ({','.join('?' for _ in protos)})")
-            params.extend(protos)
-        statuses = _split_csv(status, str.lower)
-        if statuses:
-            where.append(f"status IN ({','.join('?' for _ in statuses)})")
-            params.extend(statuses)
-        anons = _split_csv(anonymity, str.lower)
-        if anons:
-            where.append(f"anonymity IN ({','.join('?' for _ in anons)})")
-            params.extend(anons)
-        res_raw = _split_csv(residential, str.lower)
-        if res_raw:
-            res_vals: list[str] = []
-            for rv in res_raw:
-                if rv == "residential_any":
-                    for sub in ("residential", "isp", "mobile"):
-                        if sub not in res_vals:
-                            res_vals.append(sub)
-                elif rv not in res_vals:
-                    res_vals.append(rv)
-            where.append(f"residential_type IN ({','.join('?' for _ in res_vals)})")
-            params.extend(res_vals)
-        srcs = _split_csv(source, lambda s: s)
-        if srcs:
-            where.append(f"source_id IN ({','.join('?' for _ in srcs)})")
-            params.extend(srcs)
-        if origin in ("public", "subscription"):
-            where.append("COALESCE(origin, 'public') = ?")
-            params.append(origin)
-        countries = _split_csv(country, str.upper)
-        if countries:
-            where.append(f"UPPER(COALESCE(country_code, '')) IN ({','.join('?' for _ in countries)})")
-            params.extend(countries)
-        try:
-            max_lat = int(max_latency or 0)
-        except (TypeError, ValueError):
-            max_lat = 0
-        if max_lat > 0:
-            where.append("latency_ms IS NOT NULL AND latency_ms <= ?")
-            params.append(max_lat)
-
-        where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+        where_sql, params = self._build_proxy_where(
+            q=q,
+            protocol=protocol,
+            status=status,
+            anonymity=anonymity,
+            residential=residential,
+            source=source,
+            origin=origin,
+            country=country,
+            max_latency=max_latency,
+        )
         order_map = {
             "default": "CASE status WHEN 'valid' THEN 0 WHEN 'pending' THEN 1 WHEN 'expired' THEN 2 ELSE 3 END, COALESCE(latency_ms, 999999) ASC, id DESC",
             "latency_asc": "CASE status WHEN 'valid' THEN 0 WHEN 'pending' THEN 1 WHEN 'expired' THEN 2 ELSE 3 END, COALESCE(latency_ms, 999999) ASC, id DESC",
@@ -1101,8 +1167,16 @@ class ProxyDatabase:
             self._conn.commit()
             return cur.rowcount or 0
 
-    def count_stale_breakdown(self, origin: str = "public", source: str = "", include_expired: bool = True) -> dict[str, int]:
-        where = ["status IN ('failed', 'expired')" if include_expired else "status = 'failed'"]
+    def count_stale_breakdown(
+        self, origin: str = "public", source: str = "", include_expired: bool = True, include_pending: bool = False
+    ) -> dict[str, int]:
+        allowed = ["failed"]
+        if include_expired:
+            allowed.append("expired")
+        if include_pending:
+            allowed.append("pending")
+        in_sql = ",".join(f"'{s}'" for s in allowed)
+        where = [f"status IN ({in_sql})"]
         params: list[Any] = []
         if origin in ("public", "subscription"):
             where.append("COALESCE(origin, 'public') = ?")
@@ -1116,6 +1190,7 @@ class ProxyDatabase:
                 SELECT
                     SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_cnt,
                     SUM(CASE WHEN status = 'expired' THEN 1 ELSE 0 END) AS expired_cnt,
+                    SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_cnt,
                     COUNT(*) AS total_cnt
                 FROM proxies WHERE {' AND '.join(where)}
                 """,
@@ -1123,13 +1198,26 @@ class ProxyDatabase:
             ).fetchone()
         f_cnt = int(row["failed_cnt"] or 0)
         e_cnt = int(row["expired_cnt"] or 0) if include_expired else 0
-        return {"failed": f_cnt, "expired": e_cnt, "total": f_cnt + e_cnt}
+        p_cnt = int(row["pending_cnt"] or 0) if include_pending else 0
+        return {"failed": f_cnt, "expired": e_cnt, "pending": p_cnt, "total": f_cnt + e_cnt + p_cnt}
 
-    def count_failed_proxies(self, origin: str = "public", source: str = "", include_expired: bool = True) -> int:
-        return self.count_stale_breakdown(origin=origin, source=source, include_expired=include_expired)["total"]
+    def count_failed_proxies(
+        self, origin: str = "public", source: str = "", include_expired: bool = True, include_pending: bool = False
+    ) -> int:
+        return self.count_stale_breakdown(
+            origin=origin, source=source, include_expired=include_expired, include_pending=include_pending
+        )["total"]
 
-    def delete_failed_proxies(self, origin: str = "public", source: str = "", include_expired: bool = True) -> int:
-        where = ["status IN ('failed', 'expired')" if include_expired else "status = 'failed'"]
+    def delete_failed_proxies(
+        self, origin: str = "public", source: str = "", include_expired: bool = True, include_pending: bool = False
+    ) -> int:
+        allowed = ["failed"]
+        if include_expired:
+            allowed.append("expired")
+        if include_pending:
+            allowed.append("pending")
+        in_sql = ",".join(f"'{s}'" for s in allowed)
+        where = [f"status IN ({in_sql})"]
         params: list[Any] = []
         if origin in ("public", "subscription"):
             where.append("COALESCE(origin, 'public') = ?")
@@ -1144,7 +1232,96 @@ class ProxyDatabase:
             self._conn.commit()
             return cur.rowcount or 0
 
+    def delete_proxies_by_ids(self, ids: list[int]) -> int:
+        clean = [int(x) for x in ids if int(x) > 0]
+        if not clean:
+            return 0
+        deleted = 0
+        with self._lock:
+            for i in range(0, len(clean), 400):
+                chunk = clean[i : i + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = self._conn.execute(f"DELETE FROM proxies WHERE id IN ({placeholders})", chunk)
+                deleted += cur.rowcount or 0
+            self._conn.commit()
+        return deleted
+
+    def delete_subscription_nodes_not_in(self, source_id: str, keep_ids: list[int]) -> int:
+        keep = [int(x) for x in keep_ids if int(x) > 0]
+        if not keep:
+            return 0
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id FROM proxies WHERE origin = 'subscription' AND source_id = ?",
+                (source_id,),
+            ).fetchall()
+        keep_set = set(keep)
+        to_del = [int(r["id"]) for r in rows if int(r["id"]) not in keep_set]
+        return self.delete_proxies_by_ids(to_del)
+
     # ---------- Subscriptions ----------
+    def _hydrate_subscription(self, d: dict[str, Any]) -> dict[str, Any]:
+        from .subscriptions import normalize_filter_rules
+
+        try:
+            meta = json.loads(d.get("meta_json") or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except Exception:
+            meta = {}
+        try:
+            rules_raw = json.loads(d.get("filter_rules") or "{}")
+            if not isinstance(rules_raw, dict):
+                rules_raw = {}
+        except Exception:
+            rules_raw = {}
+        rules = normalize_filter_rules(rules_raw)
+        d["meta"] = meta
+        d["filter_rules"] = rules
+
+        up = d.get("upload_bytes")
+        down = d.get("download_bytes")
+        total = d.get("total_bytes")
+        used = (int(up or 0) + int(down or 0)) if (up is not None or down is not None) else None
+        d["used_bytes"] = used
+        if total is not None and int(total) > 0:
+            t_val = int(total)
+            u_val = int(used or 0)
+            d["remaining_bytes"] = max(0, t_val - u_val)
+            d["usage_pct"] = round(min(100.0, (u_val / t_val) * 100.0), 1)
+        else:
+            d["remaining_bytes"] = None
+            d["usage_pct"] = None
+
+        exp_ts = d.get("expire_ts")
+        if exp_ts:
+            try:
+                exp_dt = datetime.fromtimestamp(int(exp_ts), tz=LOCAL_TZ)
+                now_dt = datetime.now(LOCAL_TZ)
+                d["expire_date"] = exp_dt.strftime("%Y-%m-%d")
+                d["days_left"] = (exp_dt.date() - now_dt.date()).days
+            except Exception:
+                d["expire_date"] = meta.get("expire_date")
+                d["days_left"] = None
+        else:
+            d["expire_date"] = meta.get("expire_date")
+            d["days_left"] = None
+
+        active_rules = 0
+        if not rules["skip_info_nodes"]:
+            active_rules += 1
+        if rules["include_keywords"]:
+            active_rules += 1
+        if rules["exclude_keywords"]:
+            active_rules += 1
+        if rules["exclude_regex"]:
+            active_rules += 1
+        if rules["protocols"]:
+            active_rules += 1
+        active_rules += len(rules["excluded_node_names"])
+        d["active_filter_count"] = active_rules
+        return d
+
     def list_subscriptions(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
@@ -1158,7 +1335,7 @@ class ProxyDatabase:
             }
         out = []
         for r in rows:
-            d = dict(r)
+            d = self._hydrate_subscription(dict(r))
             sid = f"sub:{d['name']}"
             cnt = counts.get(sid, {"total": 0, "valid": 0})
             d["source_id"] = sid
@@ -1182,12 +1359,62 @@ class ProxyDatabase:
             )
             self._conn.commit()
             row = self._conn.execute("SELECT * FROM subscriptions WHERE name = ?", (name.strip(),)).fetchone()
-        return dict(row)
+        return self._hydrate_subscription(dict(row))
 
     def get_subscription(self, sub_id: int) -> Optional[dict[str, Any]]:
         with self._lock:
             row = self._conn.execute("SELECT * FROM subscriptions WHERE id = ?", (sub_id,)).fetchone()
-        return dict(row) if row else None
+            if not row:
+                return None
+            d = self._hydrate_subscription(dict(row))
+            sid = f"sub:{d['name']}"
+            cnt = self._conn.execute(
+                "SELECT COUNT(*) total, SUM(CASE WHEN status='valid' THEN 1 ELSE 0 END) valid FROM proxies WHERE origin='subscription' AND source_id=?",
+                (sid,),
+            ).fetchone()
+        d["source_id"] = sid
+        d["db_total"] = int(cnt["total"] or 0) if cnt else 0
+        d["db_valid"] = int(cnt["valid"] or 0) if cnt else 0
+        return d
+
+    def update_subscription_meta(self, sub_id: int, meta: dict[str, Any]) -> None:
+        existing = self.get_subscription(sub_id)
+        if not existing:
+            return
+        merged_meta = dict(existing.get("meta") or {})
+        for k, v in meta.items():
+            if k in ("upload_bytes", "download_bytes", "total_bytes", "expire_ts"):
+                continue
+            if v is not None and v != "":
+                merged_meta[k] = v
+        up = meta["upload_bytes"] if meta.get("upload_bytes") is not None else existing.get("upload_bytes")
+        down = meta["download_bytes"] if meta.get("download_bytes") is not None else existing.get("download_bytes")
+        total = meta["total_bytes"] if meta.get("total_bytes") is not None else existing.get("total_bytes")
+        exp = meta["expire_ts"] if meta.get("expire_ts") is not None else existing.get("expire_ts")
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE subscriptions SET
+                    upload_bytes = ?, download_bytes = ?, total_bytes = ?, expire_ts = ?, meta_json = ?
+                WHERE id = ?
+                """,
+                (up, down, total, exp, json.dumps(merged_meta, ensure_ascii=False), sub_id),
+            )
+            self._conn.commit()
+
+    def update_subscription_filter_rules(self, sub_id: int, rules: dict[str, Any]) -> Optional[dict[str, Any]]:
+        from .subscriptions import normalize_filter_rules
+
+        norm = normalize_filter_rules(rules)
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE subscriptions SET filter_rules = ? WHERE id = ?",
+                (json.dumps(norm, ensure_ascii=False), sub_id),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+        return self.get_subscription(sub_id)
 
     def record_subscription_result(self, sub_id: int, ok: bool, count: int, error: str | None = None) -> None:
         with self._lock:

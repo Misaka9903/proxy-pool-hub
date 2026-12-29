@@ -151,11 +151,25 @@ def make_handler(manager: PoolManager, web_dir: Path):
                     return
 
                 if path == "/api/sources":
+                    try:
+                        max_latency = max(0, int(qval("max_latency", "0") or 0))
+                    except ValueError:
+                        max_latency = 0
                     self._send_json({
                         "sources": manager.get_sources_view(),
                         "db_sources": manager.db.get_distinct_sources_in_db(),
                         "subscriptions": manager.db.list_subscriptions(),
-                        "chips": manager.db.get_chip_summary(),
+                        "chips": manager.db.get_chip_summary(
+                            q=qval("q"),
+                            protocol=qval("protocol"),
+                            status=qval("status"),
+                            anonymity=qval("anonymity"),
+                            residential=qval("residential"),
+                            source=qval("source"),
+                            origin=qval("origin"),
+                            country=qval("country"),
+                            max_latency=max_latency,
+                        ),
                     })
                     return
 
@@ -257,6 +271,18 @@ def make_handler(manager: PoolManager, web_dir: Path):
                     })
                     return
 
+                if path.startswith("/api/subscriptions/"):
+                    sid_str = path.rsplit("/", 1)[-1]
+                    if not sid_str.isdigit():
+                        self._send_json({"error": "无效的订阅 ID"}, 400)
+                        return
+                    detail = manager.get_subscription_detail(int(sid_str))
+                    if detail is None:
+                        self._send_json({"error": "订阅不存在"}, 404)
+                        return
+                    self._send_json(detail)
+                    return
+
                 if path == "/api/mihomo/status":
                     self._send_json(manager.bridge.status())
                     return
@@ -339,19 +365,25 @@ def make_handler(manager: PoolManager, web_dir: Path):
                     origin = str(body.get("origin") or "public").strip().lower()
                     source = str(body.get("source") or "").strip()
                     include_expired = bool(body.get("include_expired", True))
+                    include_pending = bool(body.get("include_pending", False))
                     if bool(body.get("dry_run")):
                         eff_origin = "subscription" if source.startswith("sub:") else (origin if origin in ("public", "subscription", "all") else "public")
-                        bd = manager.db.count_stale_breakdown(origin=eff_origin, source=source, include_expired=include_expired)
+                        bd = manager.db.count_stale_breakdown(
+                            origin=eff_origin, source=source, include_expired=include_expired, include_pending=include_pending
+                        )
                         self._send_json({
                             "ok": True,
                             "count": bd["total"],
                             "failed_count": bd["failed"],
                             "expired_count": bd["expired"],
+                            "pending_count": bd["pending"],
                             "origin": eff_origin,
                             "source": source,
                         })
                         return
-                    deleted, msg = manager.clear_failed_proxies(origin=origin, source=source, include_expired=include_expired)
+                    deleted, msg = manager.clear_failed_proxies(
+                        origin=origin, source=source, include_expired=include_expired, include_pending=include_pending
+                    )
                     self._send_json({"ok": True, "deleted": deleted, "message": msg})
                     return
 
@@ -511,6 +543,26 @@ def make_handler(manager: PoolManager, web_dir: Path):
                     ok, msg, data = manager.refresh_subscription(
                         int(body.get("id") or 0),
                         auto_probe=bool(body.get("auto_probe", True)),
+                    )
+                    self._send_json({"ok": ok, "message": msg, **data}, 200 if ok else 400)
+                    return
+
+                if path == "/api/subscriptions/filters":
+                    body = self._read_json_body()
+                    ok, msg, data = manager.save_subscription_filter_rules(
+                        int(body.get("id") or 0),
+                        body.get("filter_rules") or {},
+                        reapply_refresh=bool(body.get("reapply_refresh", False)),
+                    )
+                    self._send_json({"ok": ok, "message": msg, **data}, 200 if ok else 400)
+                    return
+
+                if path == "/api/subscriptions/node-block":
+                    body = self._read_json_body()
+                    ok, msg, data = manager.toggle_subscription_node_block(
+                        int(body.get("id") or 0),
+                        str(body.get("node_name") or ""),
+                        bool(body.get("blocked", True)),
                     )
                     self._send_json({"ok": ok, "message": msg, **data}, 200 if ok else 400)
                     return

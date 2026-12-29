@@ -714,6 +714,91 @@
     </div>
   </aside>
 
+  <!-- Centered Subscription Detail & Filter Rules Modal -->
+  <div class="modal-backdrop" id="sub-detail-drawer-backdrop" hidden>
+    <div class="modal modal-xl" id="sub-detail-drawer" hidden role="dialog" aria-modal="true" aria-label="订阅详情与过滤规则">
+      <div class="modal-header">
+        <h3 id="sub-drawer-title" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">订阅详情</h3>
+        <div class="detail-head-actions">
+          <button class="btn btn-sm" id="btn-sub-drawer-refresh" type="button">刷新订阅</button>
+          <button class="icon-btn" id="btn-close-sub-drawer" type="button" title="关闭详情 (Esc)" aria-label="关闭订阅详情">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" width="15" height="15">
+              <path d="M5 5l10 10M15 5L5 15" stroke-linecap="round" />
+            </svg>
+          </button>
+        </div>
+      </div>
+      <div class="modal-body sub-modal-body" id="sub-drawer-body">
+        <div class="sub-modal-grid">
+          <div class="sub-modal-left">
+            <div class="sub-drawer-section" id="sub-drawer-overview"></div>
+
+            <div class="sub-drawer-section">
+              <div class="sub-sec-title">节点过滤规则（持久化，每次更新自动生效）</div>
+              <label class="checkbox-label" style="margin-bottom:8px">
+                <input type="checkbox" id="sub-f-skip-info" checked />
+                <span>自动过滤公告 / 剩余流量 / 官网提示类伪节点</span>
+              </label>
+
+              <div class="form-group" style="margin-bottom:8px">
+                <label>仅保留协议（点击变绿选中，不选 = 全部协议）</label>
+                <div class="picker-chips" id="sub-f-proto-chips"></div>
+              </div>
+
+              <div class="form-grid-2" style="margin-bottom:8px">
+                <div class="form-group">
+                  <label>仅保留关键词（逗号分隔，命中其一即保留）</label>
+                  <input class="input" id="sub-f-include" placeholder="如：新加坡, 日本, 香港, SG, JP" />
+                </div>
+                <div class="form-group">
+                  <label>排除关键词（逗号分隔，命中即过滤）</label>
+                  <input class="input" id="sub-f-exclude" placeholder="如：高倍率, 3x, 5x, 测试" />
+                </div>
+              </div>
+
+              <div class="form-group" style="margin-bottom:8px">
+                <label>快捷排除标签（点击追加/移除）</label>
+                <div class="picker-chips" id="sub-f-exclude-presets">
+                  <button class="chip-btn" type="button" data-sub-exc-preset="2x,3x,4x,5x,10x">高倍率 (2x+)</button>
+                  <button class="chip-btn" type="button" data-sub-exc-preset="测试,临时,试验">测试/临时</button>
+                  <button class="chip-btn" type="button" data-sub-exc-preset="V6,IPv6">IPv6/V6</button>
+                  <button class="chip-btn" type="button" data-sub-exc-preset="直连">直连</button>
+                  <button class="chip-btn" type="button" data-sub-exc-preset="公益,实验">公益/实验</button>
+                </div>
+              </div>
+
+              <div class="form-group" style="margin-bottom:8px">
+                <label>排除正则（可选，忽略大小写，高级筛选）</label>
+                <input class="input mono" id="sub-f-regex" placeholder="例如：([2-9]|10)x|流量|到期|官网" />
+              </div>
+
+              <div class="form-group" id="sub-f-blocked-wrap" hidden style="margin-bottom:0">
+                <label>已单独屏蔽的节点（点击 × 取消屏蔽，重新拉取即可恢复）</label>
+                <div class="picker-chips" id="sub-f-blocked-chips"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="sub-modal-right">
+            <div class="sub-drawer-section sub-node-section">
+              <div class="picker-label-row" style="margin-bottom:8px">
+                <span class="sub-sec-title" style="margin:0">订阅节点列表</span>
+                <span class="muted-small" id="sub-drawer-node-count">0 条</span>
+              </div>
+              <input class="input" id="sub-drawer-node-q" type="search" placeholder="搜索节点名、协议、国家或 IP…" style="margin-bottom:8px;width:100%" />
+              <div class="sub-node-list" id="sub-drawer-nodes"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" type="button" data-sub-close="1" style="margin-right:auto">关闭</button>
+        <button class="btn" id="btn-sub-save-filters" type="button">保存并过滤现有节点</button>
+        <button class="btn btn-primary" id="btn-sub-save-refresh" type="button">保存并重新拉取订阅</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Export Modal -->
   <div class="modal-backdrop" id="export-modal" hidden>
     <div class="modal">

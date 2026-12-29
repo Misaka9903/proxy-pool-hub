@@ -27,17 +27,45 @@ _DATACENTER_KEYWORDS = (
 _IP_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
 
 
-def fetch_local_public_ip(timeout: float = 5.0) -> Optional[str]:
-    for url in ("https://api.ipify.org?format=json", "http://ip-api.com/json/?fields=query"):
+def fetch_local_public_ip(timeout: float = 4.0) -> Optional[str]:
+    """Race multiple endpoints concurrently and return the first valid public IPv4."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    urls = (
+        "https://myip.ipip.net/ip",
+        "http://ip-api.com/json/?fields=query",
+        "https://api.ipify.org?format=json",
+    )
+
+    def _fetch_one(url: str) -> Optional[str]:
+        req = urllib.request.Request(url, headers={"User-Agent": "ResidentialProxyPool/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            text = resp.read().decode("utf-8", "replace").strip()
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "ResidentialProxyPool/1.0"})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8", "replace"))
+            data = json.loads(text)
+            if isinstance(data, dict):
                 ip = data.get("ip") or data.get("query")
                 if isinstance(ip, str) and _IP_RE.fullmatch(ip.strip()):
                     return ip.strip()
         except Exception:
-            continue
+            pass
+        m = _IP_RE.search(text)
+        return m.group(1) if m else None
+
+    ex = ThreadPoolExecutor(max_workers=len(urls))
+    try:
+        futs = [ex.submit(_fetch_one, u) for u in urls]
+        for fut in as_completed(futs, timeout=timeout + 0.5):
+            try:
+                ip = fut.result()
+                if ip:
+                    return ip
+            except Exception:
+                continue
+    except Exception:
+        pass
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
     return None
 
 
@@ -82,10 +110,34 @@ def _decode_chunked(body: bytes) -> bytes:
     return bytes(out)
 
 
+async def _safe_close_writer(writer: Optional[asyncio.StreamWriter], timeout: float = 1.0) -> None:
+    """Close a StreamWriter without hanging forever on stalled TLS close_notify handshakes."""
+    if writer is None:
+        return
+    try:
+        writer.close()
+        await asyncio.wait_for(writer.wait_closed(), timeout=timeout)
+    except Exception:
+        try:
+            transport = writer.transport
+            if transport is not None:
+                transport.abort()
+        except Exception:
+            pass
+
+
 async def _read_http_response(
     reader: asyncio.StreamReader, timeout: float
 ) -> tuple[int, dict[str, str], bytes]:
-    raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=timeout)
+    deadline = time.monotonic() + max(0.5, float(timeout))
+
+    def _rem() -> float:
+        r = deadline - time.monotonic()
+        if r <= 0:
+            raise asyncio.TimeoutError("response deadline exceeded")
+        return r
+
+    raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=_rem())
     head_text = raw_head.decode("iso-8859-1", errors="replace")
     lines = head_text.split("\r\n")
     if not lines:
@@ -102,11 +154,11 @@ async def _read_http_response(
     if "content-length" in headers and headers["content-length"].isdigit():
         target_len = min(int(headers["content-length"]), 65536)
         if target_len > 0:
-            body.extend(await asyncio.wait_for(reader.readexactly(target_len), timeout=timeout))
+            body.extend(await asyncio.wait_for(reader.readexactly(target_len), timeout=_rem()))
     else:
         while len(body) < 65536:
             try:
-                chunk = await asyncio.wait_for(reader.read(4096), timeout=timeout)
+                chunk = await asyncio.wait_for(reader.read(4096), timeout=_rem())
             except asyncio.TimeoutError:
                 break
             if not chunk:
@@ -323,7 +375,7 @@ async def _probe_via_url(
                 f"Connection: close\r\n\r\n"
             )
             writer.write(req.encode("latin-1"))
-            await writer.drain()
+            await asyncio.wait_for(writer.drain(), timeout=settings.connect_timeout_seconds)
         elif proto == "socks5":
             await _socks5_handshake(
                 reader, writer, target_host, target_port, username, password, settings.connect_timeout_seconds
@@ -336,7 +388,7 @@ async def _probe_via_url(
                 f"Connection: close\r\n\r\n"
             )
             writer.write(req.encode("latin-1"))
-            await writer.drain()
+            await asyncio.wait_for(writer.drain(), timeout=settings.connect_timeout_seconds)
         elif proto == "socks4":
             tip = target_ip_cache.get(target_host)
             if not tip:
@@ -353,7 +405,7 @@ async def _probe_via_url(
                 f"Connection: close\r\n\r\n"
             )
             writer.write(req.encode("latin-1"))
-            await writer.drain()
+            await asyncio.wait_for(writer.drain(), timeout=settings.connect_timeout_seconds)
         else:
             return ProbeResult(proxy_id=pid, ok=False, error=f"unsupported protocol: {proto}")
 
@@ -378,12 +430,7 @@ async def _probe_via_url(
     except Exception as exc:
         return ProbeResult(proxy_id=pid, ok=False, error=f"{type(exc).__name__}: {str(exc)[:100]}")
     finally:
-        if writer is not None:
-            try:
-                writer.close()
-                await writer.wait_closed()
-            except Exception:
-                pass
+        await _safe_close_writer(writer)
 
 
 async def _probe_https_tunnel(
@@ -440,7 +487,7 @@ async def _probe_https_tunnel(
                 f"Proxy-Connection: keep-alive\r\n\r\n"
             )
             writer.write(req.encode("latin-1"))
-            await writer.drain()
+            await asyncio.wait_for(writer.drain(), timeout=settings.connect_timeout_seconds)
             head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=settings.connect_timeout_seconds)
             status_line = head.split(b"\r\n", 1)[0].decode("latin-1", "replace")
             parts = status_line.split(" ", 2)
@@ -476,7 +523,7 @@ async def _probe_https_tunnel(
             f"Connection: close\r\n\r\n"
         )
         writer.write(http_req.encode("latin-1"))
-        await writer.drain()
+        await asyncio.wait_for(writer.drain(), timeout=settings.connect_timeout_seconds)
 
         status, _hdrs, body = await _read_http_response(reader, settings.timeout_seconds)
         latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
@@ -494,12 +541,7 @@ async def _probe_https_tunnel(
     except Exception as exc:
         return ProbeResult(proxy_id=pid, ok=False, error=f"HTTPS {type(exc).__name__}: {str(exc)[:80]}")
     finally:
-        if writer is not None:
-            try:
-                writer.close()
-                await writer.wait_closed()
-            except Exception:
-                pass
+        await _safe_close_writer(writer)
 
 
 async def probe_batch(
@@ -517,7 +559,64 @@ async def probe_batch(
     all_results: list[ProbeResult] = []
     pending_flush: list[ProbeResult] = []
     done = 0
+    last_flush_ts = time.monotonic()
     flush_lock = asyncio.Lock()
+
+    per_proxy_cap = max(12.0, float(settings.timeout_seconds) * 2.5 + float(settings.connect_timeout_seconds))
+
+    async def _probe_one(p: dict[str, Any]) -> ProbeResult:
+        # Stage 1: anti-honeypot primary HTTP check (ip-api.com gives geo/ISP/hosting immediately!)
+        res = await _probe_via_url(p, settings.probe_url, target_ip_cache, settings, local_ip)
+        if (
+            not res.ok
+            and not cancel_event.is_set()
+            and settings.fallback_probe_url
+            and res.error
+            and res.error in ("HTTP 429", "HTTP 503", "no exit ip in response")
+        ):
+            # Only fall back on rate-limit/503 — DO NOT mask 501 Gateway error from honeypots!
+            res = await _probe_via_url(
+                p, settings.fallback_probe_url, target_ip_cache, settings, local_ip
+            )
+
+        # Stage 2: strict-TLS HTTPS CONNECT verification (blocks MITM/fake HTTP-only honeypots!)
+        if res.ok and settings.dual_check_enabled and settings.https_check_url and not cancel_event.is_set():
+            res2 = await _probe_https_tunnel(
+                p, settings.https_check_url, target_ip_cache, settings, local_ip
+            )
+            if not res2.ok:
+                res = ProbeResult(
+                    proxy_id=res.proxy_id,
+                    ok=False,
+                    latency_ms=res.latency_ms,
+                    exit_ip=res.exit_ip,
+                    error=f"dual-check {res2.error}",
+                )
+            else:
+                # Prefer Stage 2 real HTTPS tunnel RTT & keep Stage 1 geo metadata
+                res = ProbeResult(
+                    proxy_id=res.proxy_id,
+                    ok=True,
+                    latency_ms=res2.latency_ms or res.latency_ms,
+                    exit_ip=res2.exit_ip or res.exit_ip,
+                    anonymity=res.anonymity,
+                    geo=res.geo,
+                )
+
+        # Stage 3 (optional, non-fatal): anonymity header check via httpbin.org
+        if (
+            res.ok
+            and settings.check_anonymity
+            and settings.anonymity_check_url
+            and res.anonymity == "unknown"
+            and not cancel_event.is_set()
+        ):
+            res_anon = await _probe_via_url(
+                p, settings.anonymity_check_url, target_ip_cache, settings, local_ip
+            )
+            if res_anon.ok and res_anon.anonymity != "unknown":
+                res.anonymity = res_anon.anonymity
+        return res
 
     async def worker(p: dict[str, Any]) -> None:
         nonlocal done
@@ -526,69 +625,47 @@ async def probe_batch(
         async with sem:
             if cancel_event.is_set():
                 return
-            # Stage 1: anti-honeypot primary HTTP check (ip-api.com gives geo/ISP/hosting immediately!)
-            res = await _probe_via_url(p, settings.probe_url, target_ip_cache, settings, local_ip)
-            if (
-                not res.ok
-                and not cancel_event.is_set()
-                and settings.fallback_probe_url
-                and res.error
-                and res.error in ("HTTP 429", "HTTP 503", "no exit ip in response")
-            ):
-                # Only fall back on rate-limit/503 — DO NOT mask 501 Gateway error from honeypots!
-                res = await _probe_via_url(
-                    p, settings.fallback_probe_url, target_ip_cache, settings, local_ip
-                )
-
-            # Stage 2: strict-TLS HTTPS CONNECT verification (blocks MITM/fake HTTP-only honeypots!)
-            if res.ok and settings.dual_check_enabled and settings.https_check_url and not cancel_event.is_set():
-                res2 = await _probe_https_tunnel(
-                    p, settings.https_check_url, target_ip_cache, settings, local_ip
-                )
-                if not res2.ok:
-                    res = ProbeResult(
-                        proxy_id=res.proxy_id,
-                        ok=False,
-                        latency_ms=res.latency_ms,
-                        exit_ip=res.exit_ip,
-                        error=f"dual-check {res2.error}",
-                    )
-                else:
-                    # Prefer Stage 2 real HTTPS tunnel RTT & keep Stage 1 geo metadata
-                    res = ProbeResult(
-                        proxy_id=res.proxy_id,
-                        ok=True,
-                        latency_ms=res2.latency_ms or res.latency_ms,
-                        exit_ip=res2.exit_ip or res.exit_ip,
-                        anonymity=res.anonymity,
-                        geo=res.geo,
-                    )
-
-            # Stage 3 (optional, non-fatal): anonymity header check via httpbin.org
-            if (
-                res.ok
-                and settings.check_anonymity
-                and settings.anonymity_check_url
-                and res.anonymity == "unknown"
-                and not cancel_event.is_set()
-            ):
-                res_anon = await _probe_via_url(
-                    p, settings.anonymity_check_url, target_ip_cache, settings, local_ip
-                )
-                if res_anon.ok and res_anon.anonymity != "unknown":
-                    res.anonymity = res_anon.anonymity
+            try:
+                res = await asyncio.wait_for(_probe_one(p), timeout=per_proxy_cap)
+            except asyncio.TimeoutError:
+                res = ProbeResult(proxy_id=int(p["id"]), ok=False, error="probe total timeout")
+            except asyncio.CancelledError:
+                raise
 
             async with flush_lock:
+                nonlocal last_flush_ts
                 done += 1
                 all_results.append(res)
                 pending_flush.append(res)
-                if on_batch_done and (len(pending_flush) >= 10 or done == total):
+                now_m = time.monotonic()
+                if on_batch_done and (
+                    done == 1
+                    or len(pending_flush) >= 10
+                    or (now_m - last_flush_ts) >= 0.4
+                    or done == total
+                ):
                     chunk = list(pending_flush)
                     pending_flush.clear()
+                    last_flush_ts = now_m
                     on_batch_done(chunk, done, total)
 
     tasks = [asyncio.create_task(worker(p)) for p in proxies]
-    await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _watch_cancel() -> None:
+        await cancel_event.wait()
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+
+    watcher = asyncio.create_task(_watch_cancel())
+    try:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        watcher.cancel()
+        try:
+            await watcher
+        except (asyncio.CancelledError, Exception):
+            pass
 
     if pending_flush and on_batch_done:
         on_batch_done(list(pending_flush), done, total)

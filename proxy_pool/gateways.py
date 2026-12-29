@@ -57,9 +57,13 @@ async def _pipe_streams(
     finally:
         try:
             writer.close()
-            await writer.wait_closed()
+            await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
         except Exception:
-            pass
+            try:
+                if writer.transport is not None:
+                    writer.transport.abort()
+            except Exception:
+                pass
 
 
 async def _open_upstream_tunnel(

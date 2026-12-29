@@ -38,6 +38,9 @@
     sourcesPayload: null,
     colFilters: { proto: [], status: [], anon: [], res: [], exit: [], source: [], maxLatency: 0 },
     activeFilterCol: null,
+    subDrawerId: null,
+    subDrawerDetail: null,
+    subFilterProtos: [],
   };
 
   const TABLE_COLS = [
@@ -330,7 +333,7 @@
         renderFilterButtons();
         if (clearBtn) clearBtn.hidden = !inp.value.trim();
         clearTimeout(t);
-        t = setTimeout(() => { state.page = 1; refreshAll(false); }, 180);
+        t = setTimeout(() => { state.page = 1; refreshAll(true); }, 180);
       });
       setTimeout(() => { inp.focus(); }, 20);
       return;
@@ -354,7 +357,7 @@
           state.page = 1;
           renderFilterButtons();
           renderColFilterBody("latency");
-          refreshAll(false);
+          refreshAll(true);
         });
       });
       const applyCustom = () => {
@@ -363,7 +366,7 @@
         state.page = 1;
         renderFilterButtons();
         renderColFilterBody("latency");
-        refreshAll(false);
+        refreshAll(true);
       };
       $("btn-apply-lat-filter").addEventListener("click", applyCustom);
       $("col-filter-lat-input").addEventListener("keydown", (e) => {
@@ -874,7 +877,10 @@
 
     const runBtn = $("btn-run-pipeline");
     runBtn.disabled = state.pubRunning;
-    runBtn.textContent = state.pubRunning ? "自动流水线运行中…" : "运行自动流水线";
+    const pubLbl = pubLane.task_label || "";
+    runBtn.textContent = state.pubRunning
+      ? (pubLbl.includes("流水线") || pubLbl.includes("调度") ? "自动流水线运行中…" : `${pubLbl || "公开池任务"}中…`)
+      : "运行自动流水线";
     // Dual-lane: verify-selected stays enabled whenever at least one lane is free!
     $("btn-verify-selected").disabled = state.pubRunning && state.subRunning;
     $("btn-verify-all").disabled = state.pubRunning;
@@ -993,7 +999,11 @@
 
     // 2. Render dynamic protocol chips (HTTP / HTTPS / SOCKS5 / SOCKS4 / VMESS / VLESS / TROJAN / HYSTERIA2...)
     const protoOrder = ["http", "https", "socks5", "socks4", "vmess", "vless", "trojan", "ss", "hysteria2", "tuic", "anytls"];
-    const pItems = (chips.protocols || []).slice().sort((a, b) => {
+    const pMap = new Map((chips.protocols || []).map((pi) => [pi.protocol, pi]));
+    curProtoList.forEach((pv) => {
+      if (!pMap.has(pv)) pMap.set(pv, { protocol: pv, total: 0, valid: 0 });
+    });
+    const pItems = Array.from(pMap.values()).sort((a, b) => {
       const ia = protoOrder.indexOf(a.protocol);
       const ib = protoOrder.indexOf(b.protocol);
       return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
@@ -1008,7 +1018,11 @@
     // 2.5 Render dynamic country chips (All countries + top 30 countries with Chinese name, ISO code & count)
     const cBar = $("chip-bar-countries");
     const cSel = $("filter-country");
-    const cItems = chips.countries || [];
+    const cMap = new Map((chips.countries || []).map((c) => [c.cc, c]));
+    curCountryList.forEach((cc) => {
+      if (!cMap.has(cc)) cMap.set(cc, { cc, cn: fmtCountryLabel(cc), total: 0, valid: 0 });
+    });
+    const cItems = Array.from(cMap.values());
     if (cSel) {
       const cOpts = [`<option value="">全部地区</option>`].concat(
         cItems.map((c) => `<option value="${esc(c.cc)}">${esc(fmtCountryLabel(c.cc, c.cn))} (${esc(c.cc)})</option>`)
@@ -1320,6 +1334,39 @@
     }).join("");
   }
 
+  function fmtExpiryBadge(s) {
+    if (s.expire_date) {
+      if (s.days_left != null) {
+        if (s.days_left < 0) return `<span class="sub-meta-pill is-danger">已过期 (${esc(s.expire_date)})</span>`;
+        if (s.days_left <= 7) return `<span class="sub-meta-pill is-warn">到期 ${esc(s.expire_date)} · 剩 ${s.days_left} 天</span>`;
+        return `<span class="sub-meta-pill is-ok">到期 ${esc(s.expire_date)} · 剩 ${s.days_left} 天</span>`;
+      }
+      return `<span class="sub-meta-pill is-ok">到期 ${esc(s.expire_date)}</span>`;
+    }
+    return "";
+  }
+
+  function fmtQuotaBlock(s) {
+    const hasTotal = s.total_bytes != null && Number(s.total_bytes) > 0;
+    if (hasTotal) {
+      const pct = Number(s.usage_pct ?? 0);
+      const cls = pct >= 90 ? "is-danger" : (pct >= 75 ? "is-warn" : "");
+      return `
+        <div class="sub-quota-wrap">
+          <div class="sub-quota-row">
+            <span>已用 <b>${fmtBytes(s.used_bytes)}</b> / ${fmtBytes(s.total_bytes)}（${pct}%）</span>
+            <span>剩余 <b>${fmtBytes(s.remaining_bytes)}</b></span>
+          </div>
+          <div class="sub-quota-bar"><div class="sub-quota-fill ${cls}" style="width:${Math.min(100, Math.max(0, pct))}%"></div></div>
+        </div>
+      `;
+    }
+    if (s.meta && s.meta.remaining_text) {
+      return `<div class="sub-meta-pills"><span class="sub-meta-pill is-ok">剩余流量：${esc(s.meta.remaining_text)}</span></div>`;
+    }
+    return "";
+  }
+
   function renderSubscriptions(payload) {
     renderMihomoStatus(payload.mihomo);
     const sc = payload.schedule;
@@ -1357,20 +1404,166 @@
       box.innerHTML = `<div class="empty-state" style="padding:28px"><div class="empty-title">暂无已导入订阅</div><div class="empty-desc">在上方填写订阅链接或直接粘贴 Clash YAML / Base64 / 节点链接后点击「解析并导入」。</div></div>`;
       return;
     }
-    box.innerHTML = list.map((s) => `
+    box.innerHTML = list.map((s) => {
+      const expPill = fmtExpiryBadge(s);
+      const resetPill = s.meta && s.meta.reset_days != null ? `<span class="sub-meta-pill">重置剩 ${esc(s.meta.reset_days)} 天</span>` : "";
+      const filterCnt = Number(s.active_filter_count || 0);
+      const filterPill = filterCnt > 0 ? `<span class="sub-meta-pill is-indigo">已设 ${filterCnt} 项过滤</span>` : "";
+      const filteredLast = s.meta && Number(s.meta.last_filtered_count || 0) > 0
+        ? `<span class="sub-meta-pill">上次过滤 ${Number(s.meta.last_filtered_count)} 条</span>`
+        : "";
+      const pillsHtml = (expPill || resetPill || filterPill || filteredLast)
+        ? `<div class="sub-meta-pills">${expPill}${resetPill}${filterPill}${filteredLast}</div>`
+        : "";
+      return `
       <div class="sub-item">
         <div style="min-width:0;flex:1">
-          <div style="font-weight:700;font-size:13px">${esc(s.name)} <span class="badge ${s.last_ok === 0 ? "badge-failed" : "badge-valid"}">${s.last_ok === 0 ? "失败" : "正常"}</span></div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <button class="sub-name-btn" data-sub-detail="${s.id}" type="button" title="点击查看订阅详情、流量到期与节点过滤规则">${esc(s.name)}</button>
+            <span class="badge ${s.last_ok === 0 ? "badge-failed" : "badge-valid"}">${s.last_ok === 0 ? "失败" : "正常"}</span>
+          </div>
+          ${fmtQuotaBlock(s)}
+          ${pillsHtml}
           <div class="sub-item-meta">${s.url ? esc(s.url) : "（粘贴导入的静态内容）"}</div>
-          <div class="sub-item-meta">池内节点 <b>${s.db_total ?? 0}</b> · 可用 <b>${s.db_valid ?? 0}</b> · 上次解析 ${s.last_count ?? 0} 条 · 更新于 ${esc(s.last_updated_at || "—")}</div>
+          <div class="sub-item-meta">池内节点 <b>${s.db_total ?? 0}</b> · 可用 <b>${s.db_valid ?? 0}</b> · 上次保留 ${s.last_count ?? 0} 条 · 更新于 ${esc(s.last_updated_at || "—")}</div>
           ${s.last_error ? `<div class="source-err">${esc(s.last_error)}</div>` : ""}
         </div>
         <div class="gw-actions-left">
+          <button class="btn" data-sub-detail="${s.id}" type="button">详情与过滤</button>
           ${s.url ? `<button class="btn" data-sub-refresh="${s.id}" type="button">刷新</button>` : ""}
           <button class="btn-text" style="color:var(--danger)" data-sub-del="${s.id}" type="button">删除</button>
         </div>
       </div>
-    `).join("");
+    `;
+    }).join("");
+  }
+
+  function closeSubDetailDrawer() {
+    const dr = $("sub-detail-drawer");
+    const bd = $("sub-detail-drawer-backdrop");
+    if (dr) dr.hidden = true;
+    if (bd) bd.hidden = true;
+    state.subDrawerId = null;
+  }
+
+  function renderSubDrawerProtoChips(protos) {
+    const all = Array.from(new Set([...(protos || []), ...(state.subFilterProtos || [])])).sort();
+    const box = $("sub-f-proto-chips");
+    if (!box) return;
+    if (!all.length) {
+      box.innerHTML = `<span class="muted-small">暂无协议</span>`;
+      return;
+    }
+    const sel = new Set(state.subFilterProtos || []);
+    box.innerHTML = all.map((p) => {
+      const act = sel.has(p) ? "is-active" : "";
+      return `<button class="chip-btn ${act}" type="button" data-sub-f-proto="${esc(p)}">${esc(p.toUpperCase())}</button>`;
+    }).join("");
+  }
+
+  function renderSubDrawerNodes() {
+    const detail = state.subDrawerDetail;
+    const listBox = $("sub-drawer-nodes");
+    const cntEl = $("sub-drawer-node-count");
+    if (!detail || !listBox) return;
+    const q = ($("sub-drawer-node-q")?.value || "").trim().toLowerCase();
+    const all = detail.nodes || [];
+    const filtered = q
+      ? all.filter((n) => `${n.node_name || ""} ${n.protocol || ""} ${n.country_code || ""} ${n.host || ""} ${n.exit_ip || ""}`.toLowerCase().includes(q))
+      : all;
+    if (cntEl) cntEl.textContent = `显示 ${filtered.length} / ${all.length} 条`;
+    if (!filtered.length) {
+      listBox.innerHTML = `<div class="empty-state" style="padding:18px"><div class="empty-desc">没有匹配的节点</div></div>`;
+      return;
+    }
+    const statusLabelMap = { valid: "可用", pending: "待测", expired: "过期", failed: "失效" };
+    listBox.innerHTML = filtered.map((n) => {
+      const nm = n.node_name || `${n.host}:${n.port}`;
+      const st = n.status || "pending";
+      const dotColor = st === "valid" ? "var(--ok)" : (st === "failed" ? "var(--danger)" : (st === "expired" ? "var(--warn)" : "var(--primary)"));
+      const latTxt = n.latency_ms != null ? `${n.latency_ms}ms` : (statusLabelMap[st] || st);
+      const isTesting = state.testingIds.has(Number(n.id));
+      return `
+        <div class="sub-node-row">
+          <div class="sub-node-main">
+            <span class="status-dot" style="background:${dotColor};margin-right:0"></span>
+            <span class="sub-node-name" title="${esc(nm)}">${esc(nm)}</span>
+            <span class="badge badge-proto">${esc(n.protocol)}</span>
+          </div>
+          <span class="sub-node-meta mono">${esc(n.country_code || "")} ${esc(latTxt)}</span>
+          <div style="display:flex;gap:4px;flex-shrink:0">
+            <button class="row-test-btn" data-sub-node-test="${n.id}" type="button" ${isTesting ? "disabled" : ""}>${isTesting ? "测速中" : "测速"}</button>
+            <button class="row-copy-btn" style="color:var(--danger);border-color:var(--danger-border)" data-sub-node-block="${esc(nm)}" type="button" title="屏蔽此节点，移出池子且下次更新不再导入">屏蔽</button>
+          </div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  function renderSubDetailDrawer(detail) {
+    state.subDrawerDetail = detail;
+    const s = detail.subscription || {};
+    state.subDrawerId = Number(s.id || 0);
+    $("sub-drawer-title").textContent = `订阅详情 · ${s.name || ""}`;
+    const rfBtn = $("btn-sub-drawer-refresh");
+    if (rfBtn) rfBtn.hidden = !s.url;
+
+    const meta = s.meta || {};
+    const infoNotes = Array.isArray(meta.info_notes) ? meta.info_notes : [];
+    const expPill = fmtExpiryBadge(s);
+    const resetPill = meta.reset_days != null ? `<span class="sub-meta-pill">重置剩 ${esc(meta.reset_days)} 天</span>` : "";
+    const webLink = meta.web_page_url && /^https?:\/\//i.test(meta.web_page_url)
+      ? `<a class="link-btn" href="${esc(meta.web_page_url)}" target="_blank" rel="noreferrer" style="padding:0;font-size:11.5px">打开订阅官网 ↗</a>`
+      : "";
+    $("sub-drawer-overview").innerHTML = `
+      <div class="picker-label-row">
+        <span class="sub-sec-title" style="margin:0">订阅概览与流量/到期信息</span>
+        ${webLink}
+      </div>
+      <div class="sub-meta-pills">
+        <span class="sub-meta-pill ${s.last_ok === 0 ? "is-danger" : "is-ok"}">${s.last_ok === 0 ? "最近更新失败" : "状态正常"}</span>
+        <span class="sub-meta-pill">池内 ${s.db_total ?? 0} / 可用 ${s.db_valid ?? 0}</span>
+        ${expPill}${resetPill}
+        ${meta.last_filtered_count > 0 ? `<span class="sub-meta-pill">上次过滤 ${meta.last_filtered_count} 条</span>` : ""}
+      </div>
+      ${fmtQuotaBlock(s)}
+      <div class="sub-item-meta" style="margin-top:6px">上传：<b>${s.upload_bytes != null ? fmtBytes(s.upload_bytes) : "—"}</b> · 下载：<b>${s.download_bytes != null ? fmtBytes(s.download_bytes) : "—"}</b> · 更新时间：${esc(s.last_updated_at || "—")}</div>
+      ${s.url ? `<div class="sub-item-meta mono" style="margin-top:3px">${esc(s.url)}</div>` : ""}
+      ${infoNotes.length ? `<div class="sub-item-meta" style="margin-top:6px">机场公告节点信息：${infoNotes.map((n) => `<code>${esc(n)}</code>`).join(" ")}</div>` : ""}
+      ${s.last_error ? `<div class="source-err" style="margin-top:6px">${esc(s.last_error)}</div>` : ""}
+    `;
+
+    const r = s.filter_rules || {};
+    $("sub-f-skip-info").checked = r.skip_info_nodes !== false;
+    $("sub-f-include").value = r.include_keywords || "";
+    $("sub-f-exclude").value = r.exclude_keywords || "";
+    $("sub-f-regex").value = r.exclude_regex || "";
+    state.subFilterProtos = Array.isArray(r.protocols) ? [...r.protocols] : [];
+    renderSubDrawerProtoChips(detail.protocols || []);
+
+    const blocked = Array.isArray(r.excluded_node_names) ? r.excluded_node_names : [];
+    $("sub-f-blocked-wrap").hidden = blocked.length === 0;
+    $("sub-f-blocked-chips").innerHTML = blocked.map((nm) =>
+      `<button class="chip-btn sub-blocked-chip" type="button" data-sub-unblock="${esc(nm)}" title="点击恢复此节点">${esc(nm)} ×</button>`
+    ).join("");
+
+    renderSubDrawerNodes();
+  }
+
+  async function openSubDetailDrawer(subId) {
+    try {
+      const detail = await api(`/api/subscriptions/${subId}`);
+      if (!detail || !detail.subscription) {
+        toast("未找到订阅详情");
+        return;
+      }
+      renderSubDetailDrawer(detail);
+      $("sub-detail-drawer-backdrop").hidden = false;
+      $("sub-detail-drawer").hidden = false;
+      $("sub-drawer-node-q").value = "";
+    } catch (e) {
+      if (!e.authRequired) toast(`加载订阅详情失败: ${e.message}`);
+    }
   }
 
   function renderDetailObj(d) {
@@ -1532,7 +1725,10 @@
         api(`/api/proxies?${qs}`),
         api(`/api/logs?after_id=${state.lastLogId}&limit=200`),
       ];
-      if (includeSources) tasks.push(api("/api/sources"));
+      if (includeSources) {
+        const srcQs = getFilterParams(true).toString();
+        tasks.push(api(srcQs ? `/api/sources?${srcQs}` : "/api/sources"));
+      }
       const [st, pr, lg, sr] = await Promise.all(tasks);
       renderState(st);
       renderProxies(pr);
@@ -1930,6 +2126,7 @@
         closeColFilterMenu();
         closeRowActionMenu();
         closeDetailDrawer();
+        closeSubDetailDrawer();
         for (const mid of ["export-modal", "gw-modal", "iplogs-modal", "toml-modal"]) {
           const m = $(mid);
           if (m && !m.hidden) m.hidden = true;
@@ -2232,7 +2429,7 @@
     $("filter-q").addEventListener("input", () => {
       renderFilterButtons();
       clearTimeout(qTimer);
-      qTimer = setTimeout(() => { state.page = 1; refreshAll(false); }, 180);
+      qTimer = setTimeout(() => { state.page = 1; refreshAll(true); }, 180);
     });
     const filterSelectMap = {
       "filter-protocol": "proto",
@@ -2682,6 +2879,10 @@
     });
 
     $("subscriptions-list").addEventListener("click", async (e) => {
+      const dt = e.target.closest("[data-sub-detail]");
+      if (dt) {
+        return openSubDetailDrawer(Number(dt.dataset.subDetail));
+      }
       const rf = e.target.closest("[data-sub-refresh]");
       if (rf) {
         toast("正在刷新订阅…");
@@ -2694,8 +2895,152 @@
       if (dl) {
         const res = await api("/api/subscriptions/delete", { method: "POST", body: JSON.stringify({ id: Number(dl.dataset.subDel) }) });
         toast(res.message || "已删除");
+        if (Number(state.subDrawerId) === Number(dl.dataset.subDel)) closeSubDetailDrawer();
         await refreshSubscriptions();
         return refreshAll(true);
+      }
+    });
+
+    // Subscription Detail & Filter Modal events
+    $("btn-close-sub-drawer").addEventListener("click", closeSubDetailDrawer);
+    document.querySelectorAll("[data-sub-close]").forEach((btn) => {
+      btn.addEventListener("click", closeSubDetailDrawer);
+    });
+    $("sub-detail-drawer-backdrop").addEventListener("click", (e) => {
+      if (e.target === $("sub-detail-drawer-backdrop")) closeSubDetailDrawer();
+    });
+    $("btn-sub-drawer-refresh").addEventListener("click", async () => {
+      if (!state.subDrawerId) return;
+      const btn = $("btn-sub-drawer-refresh");
+      btn.disabled = true;
+      btn.textContent = "刷新中…";
+      try {
+        const res = await api("/api/subscriptions/refresh", {
+          method: "POST",
+          body: JSON.stringify({ id: state.subDrawerId, auto_probe: false }),
+        });
+        toast(res.message || "已刷新");
+        await openSubDetailDrawer(state.subDrawerId);
+        await refreshSubscriptions();
+        await refreshAll(true);
+      } catch (e) {
+        if (!e.authRequired) toast(`刷新失败: ${e.message}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "刷新订阅";
+      }
+    });
+    $("sub-f-proto-chips").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-sub-f-proto]");
+      if (!btn) return;
+      const p = btn.dataset.subFProto;
+      const set = new Set(state.subFilterProtos || []);
+      if (set.has(p)) set.delete(p);
+      else set.add(p);
+      state.subFilterProtos = Array.from(set);
+      renderSubDrawerProtoChips(state.subDrawerDetail?.protocols || []);
+    });
+    $("sub-f-exclude-presets").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-sub-exc-preset]");
+      if (!btn) return;
+      const addList = btn.dataset.subExcPreset.split(",").map((s) => s.trim()).filter(Boolean);
+      const cur = ($("sub-f-exclude").value || "").split(/[,，;\n]+/).map((s) => s.trim()).filter(Boolean);
+      const curLower = new Set(cur.map((s) => s.toLowerCase()));
+      const allPresent = addList.every((k) => curLower.has(k.toLowerCase()));
+      let next;
+      if (allPresent) {
+        const rm = new Set(addList.map((k) => k.toLowerCase()));
+        next = cur.filter((k) => !rm.has(k.toLowerCase()));
+      } else {
+        next = [...cur];
+        addList.forEach((k) => { if (!curLower.has(k.toLowerCase())) next.push(k); });
+      }
+      $("sub-f-exclude").value = next.join(", ");
+    });
+    const collectSubFilterRules = () => ({
+      skip_info_nodes: $("sub-f-skip-info").checked,
+      include_keywords: $("sub-f-include").value.trim(),
+      exclude_keywords: $("sub-f-exclude").value.trim(),
+      exclude_regex: $("sub-f-regex").value.trim(),
+      protocols: state.subFilterProtos || [],
+      excluded_node_names: state.subDrawerDetail?.subscription?.filter_rules?.excluded_node_names || [],
+    });
+    const saveSubFilters = async (reapplyRefresh) => {
+      if (!state.subDrawerId) return;
+      const b1 = $("btn-sub-save-filters");
+      const b2 = $("btn-sub-save-refresh");
+      b1.disabled = true;
+      b2.disabled = true;
+      try {
+        const res = await api("/api/subscriptions/filters", {
+          method: "POST",
+          body: JSON.stringify({
+            id: state.subDrawerId,
+            filter_rules: collectSubFilterRules(),
+            reapply_refresh: reapplyRefresh,
+          }),
+        });
+        toast(res.message || (res.ok ? "过滤规则已保存" : "操作失败"));
+        if (res.subscription) renderSubDetailDrawer(res);
+        await refreshSubscriptions();
+        await refreshAll(true);
+      } catch (e) {
+        if (!e.authRequired) toast(`保存失败: ${e.message}`);
+      } finally {
+        b1.disabled = false;
+        b2.disabled = false;
+      }
+    };
+    $("btn-sub-save-filters").addEventListener("click", () => saveSubFilters(false));
+    $("btn-sub-save-refresh").addEventListener("click", () => saveSubFilters(true));
+    $("sub-f-blocked-chips").addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-sub-unblock]");
+      if (!btn || !state.subDrawerId) return;
+      const nm = btn.dataset.subUnblock;
+      try {
+        const res = await api("/api/subscriptions/node-block", {
+          method: "POST",
+          body: JSON.stringify({ id: state.subDrawerId, node_name: nm, blocked: false }),
+        });
+        toast(res.message || "已恢复节点");
+        if (res.subscription) renderSubDetailDrawer(res);
+        await refreshSubscriptions();
+      } catch (err) {
+        if (!err.authRequired) toast(`操作失败: ${err.message}`);
+      }
+    });
+    $("sub-drawer-node-q").addEventListener("input", renderSubDrawerNodes);
+    $("sub-drawer-nodes").addEventListener("click", async (e) => {
+      const tb = e.target.closest("[data-sub-node-test]");
+      if (tb) {
+        const pid = Number(tb.dataset.subNodeTest);
+        tb.disabled = true;
+        tb.textContent = "测速中";
+        try {
+          const res = await api("/api/proxies/test", { method: "POST", body: JSON.stringify({ id: pid }) });
+          toast(res.message || (res.ok ? "测试成功" : "测试失败"));
+          if (state.subDrawerId) await openSubDetailDrawer(state.subDrawerId);
+          await refreshSubscriptions();
+        } catch (err) {
+          if (!err.authRequired) toast(`测速失败: ${err.message}`);
+        }
+        return;
+      }
+      const blk = e.target.closest("[data-sub-node-block]");
+      if (blk && state.subDrawerId) {
+        const nm = blk.dataset.subNodeBlock;
+        try {
+          const res = await api("/api/subscriptions/node-block", {
+            method: "POST",
+            body: JSON.stringify({ id: state.subDrawerId, node_name: nm, blocked: true }),
+          });
+          toast(res.message || "已屏蔽节点");
+          if (res.subscription) renderSubDetailDrawer(res);
+          await refreshSubscriptions();
+          await refreshAll(true);
+        } catch (err) {
+          if (!err.authRequired) toast(`屏蔽失败: ${err.message}`);
+        }
       }
     });
 
