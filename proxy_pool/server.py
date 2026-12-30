@@ -338,7 +338,7 @@ def make_handler(manager: PoolManager, web_dir: Path):
                     self._send_json({"ok": True, "message": "探测选项已保存", "probe_options": cfg})
                     return
 
-                if path == "/api/proxies/test":
+                if path == "/api/settings/notify":
                     body = self._read_json_body()
                     ok, msg, cfg = manager.save_notify_config(body)
                     self._send_json({"ok": ok, "message": msg, "notify": cfg}, 200 if ok else 400)
