@@ -39,11 +39,45 @@ def parse_google_gl(html_text: str) -> Optional[str]:
     return normalize_region_code(m.group(1)) if m else None
 
 
+_META_JSON_SCRIPT_RE = re.compile(
+    r'<script[^>]*type=["\']application/json["\'][^>]*>(.*?)</script>',
+    re.IGNORECASE | re.DOTALL,
+)
+_META_SCOPE_HINTS = (
+    "PolarisViewer", "XIGSharedData", "RelayPrefetchedStreamCache",
+    "language_code", "locale", "viewer",
+)
+
+
 def parse_meta_country_code(html_text: str) -> Optional[str]:
     if not html_text:
         return None
+    # Prefer embedded JSON scripts containing viewer/locale hints to avoid stray matches
+    for m_script in _META_JSON_SCRIPT_RE.finditer(html_text):
+        chunk = m_script.group(1)
+        if any(h in chunk for h in _META_SCOPE_HINTS):
+            m = _META_CC_RE.search(chunk)
+            if m:
+                code = normalize_region_code(m.group(1))
+                if code:
+                    return code
+    # Secondary: look inside any embedded JSON script block
+    for m_script in _META_JSON_SCRIPT_RE.finditer(html_text):
+        m = _META_CC_RE.search(m_script.group(1))
+        if m:
+            code = normalize_region_code(m.group(1))
+            if code:
+                return code
+    # Fallback: full HTML scan
     m = _META_CC_RE.search(html_text)
     return normalize_region_code(m.group(1)) if m else None
+
+
+def _is_transient_error(err: Any) -> bool:
+    if isinstance(err, (asyncio.TimeoutError, TimeoutError, ssl.SSLError, ConnectionResetError, asyncio.IncompleteReadError, BrokenPipeError)):
+        return True
+    s = str(err or "").lower()
+    return any(tok in s for tok in ("timeout", "unexpected eof", "connection reset", "broken pipe", "eof occurred", "sslerror", "incomplete"))
 
 _DATACENTER_KEYWORDS = (
     "amazon", "aws", "google cloud", "google llc", "microsoft", "azure",
@@ -815,28 +849,40 @@ async def _check_google_region(
     conn_to = max(5.0, float(settings.connect_timeout_seconds))
     read_to = max(9.0, float(settings.timeout_seconds) + 3.0)
     last_err: Optional[str] = None
-    for url in ("https://www.youtube.com/premium", "https://www.youtube.com/"):
-        if cancel_event.is_set():
-            return None, "cancelled"
-        try:
-            status, _rh, body = await _https_get_via_proxy(
-                proxy, url, hdrs, target_ip_cache,
-                connect_timeout=conn_to,
-                read_timeout=read_to,
-                max_bytes=655360,
-                early_regex=_GOOGLE_GL_RE,
-            )
-            if status == 200 and body:
-                code = parse_google_gl(body.decode("utf-8", errors="ignore"))
-                if code:
-                    return code, None
-                last_err = "GL field missing"
-            else:
+    attempts = (
+        ("https://www.youtube.com/premium", True),
+        ("https://www.youtube.com/", False),
+    )
+    for url, retry_transient in attempts:
+        max_tries = 2 if retry_transient else 1
+        for attempt_idx in range(max_tries):
+            if cancel_event.is_set():
+                return None, "cancelled"
+            if attempt_idx > 0:
+                await asyncio.sleep(1.0)
+            try:
+                status, _rh, body = await _https_get_via_proxy(
+                    proxy, url, hdrs, target_ip_cache,
+                    connect_timeout=conn_to,
+                    read_timeout=read_to,
+                    max_bytes=655360,
+                    early_regex=_GOOGLE_GL_RE,
+                )
+                if status == 200 and body:
+                    code = parse_google_gl(body.decode("utf-8", errors="ignore"))
+                    if code:
+                        return code, None
+                    last_err = "GL field missing"
+                    break
                 last_err = f"HTTP {status}"
-        except asyncio.TimeoutError:
-            last_err = "timeout"
-        except Exception as exc:
-            last_err = f"{type(exc).__name__}: {str(exc)[:60]}"
+                if status not in (429, 502, 503, 504):
+                    break
+            except asyncio.TimeoutError:
+                last_err = "timeout"
+            except Exception as exc:
+                last_err = f"{type(exc).__name__}: {str(exc)[:60]}"
+                if not _is_transient_error(exc):
+                    break
     return None, last_err
 
 
@@ -854,34 +900,42 @@ async def _check_meta_region(
     conn_to = max(5.0, float(settings.connect_timeout_seconds))
     read_to = max(9.0, float(settings.timeout_seconds) + 3.0)
     last_err: Optional[str] = None
-    urls = (
-        "https://www.instagram.com/accounts/signup/phone/",
-        "https://www.instagram.com/",
+    attempts = (
+        ("https://www.instagram.com/accounts/signup/phone/", True),
+        ("https://www.instagram.com/", False),
     )
-    for idx, url in enumerate(urls):
-        if cancel_event.is_set():
-            return None, "cancelled"
-        if idx > 0:
+    for url_idx, (url, retry_transient) in enumerate(attempts):
+        if url_idx > 0 and not cancel_event.is_set():
             await asyncio.sleep(0.6)
-        try:
-            status, _rh, body = await _https_get_via_proxy(
-                proxy, url, hdrs, target_ip_cache,
-                connect_timeout=conn_to,
-                read_timeout=read_to,
-                max_bytes=262144,
-                early_regex=_META_CC_RE,
-            )
-            if status == 200 and body:
-                code = parse_meta_country_code(body.decode("utf-8", errors="ignore"))
-                if code:
-                    return code, None
-                last_err = "country_code missing"
-            else:
+        max_tries = 2 if retry_transient else 1
+        for attempt_idx in range(max_tries):
+            if cancel_event.is_set():
+                return None, "cancelled"
+            if attempt_idx > 0:
+                await asyncio.sleep(1.0)
+            try:
+                status, _rh, body = await _https_get_via_proxy(
+                    proxy, url, hdrs, target_ip_cache,
+                    connect_timeout=conn_to,
+                    read_timeout=read_to,
+                    max_bytes=262144,
+                    early_regex=_META_CC_RE,
+                )
+                if status == 200 and body:
+                    code = parse_meta_country_code(body.decode("utf-8", errors="ignore"))
+                    if code:
+                        return code, None
+                    last_err = "country_code missing"
+                    break
                 last_err = f"HTTP {status}"
-        except asyncio.TimeoutError:
-            last_err = "timeout"
-        except Exception as exc:
-            last_err = f"{type(exc).__name__}: {str(exc)[:60]}"
+                if status not in (429, 502, 503, 504):
+                    break
+            except asyncio.TimeoutError:
+                last_err = "timeout"
+            except Exception as exc:
+                last_err = f"{type(exc).__name__}: {str(exc)[:60]}"
+                if not _is_transient_error(exc):
+                    break
     return None, last_err
 
 
@@ -890,22 +944,43 @@ async def check_sent_cn_for_proxy(
     settings: AppSettings,
     target_ip_cache: Optional[dict[str, str]] = None,
     cancel_event: Optional[asyncio.Event] = None,
+    check_google: bool = True,
+    check_meta: bool = True,
+    existing_google: Optional[str] = None,
+    existing_meta: Optional[str] = None,
 ) -> dict[str, Any]:
     cache = target_ip_cache if target_ip_cache is not None else {}
     cev = cancel_event if cancel_event is not None else asyncio.Event()
     pid = int(proxy["id"])
-    (g_code, g_err), (m_code, m_err) = await asyncio.gather(
-        _check_google_region(proxy, settings, cache, cev),
-        _check_meta_region(proxy, settings, cache, cev),
-    )
+
+    async def _skip(val: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+        return normalize_region_code(val), None
+
+    g_coro = _check_google_region(proxy, settings, cache, cev) if check_google else _skip(existing_google)
+    m_coro = _check_meta_region(proxy, settings, cache, cev) if check_meta else _skip(existing_meta)
+    (g_code, g_err), (m_code, m_err) = await asyncio.gather(g_coro, m_coro)
     return {
         "proxy_id": pid,
+        "exit_ip": str(proxy.get("exit_ip") or "").strip() or None,
         "google_region": g_code,
         "meta_region": m_code,
-        "google_error": g_err,
-        "meta_error": m_err,
+        "google_error": g_err if not g_code else None,
+        "meta_error": m_err if not m_code else None,
         "sent_cn": compute_sent_cn_status(g_code, m_code),
     }
+
+
+def _pick_group_rep(members: list[dict[str, Any]], skip_id: Optional[int] = None) -> dict[str, Any]:
+    pool = [m for m in members if int(m["id"]) != skip_id] if (skip_id is not None and len(members) > 1) else members
+    return sorted(
+        pool,
+        key=lambda p: (
+            0 if p.get("status") == "valid" else 1,
+            0 if (p.get("bridge_port") or p.get("protocol") not in ENCRYPTED_PROTOCOLS) else 1,
+            int(p.get("latency_ms") if p.get("latency_ms") is not None else 999999),
+            int(p["id"]),
+        ),
+    )[0]
 
 
 async def check_sent_cn_batch(
@@ -914,63 +989,156 @@ async def check_sent_cn_batch(
     cancel_event: asyncio.Event,
     concurrency: int = 8,
     on_batch_done: Optional[Callable[[list[dict[str, Any]], int, int], None]] = None,
+    cached_by_ip: Optional[dict[str, dict[str, Any]]] = None,
+    retry_unknown_pass: bool = True,
 ) -> list[dict[str, Any]]:
     total = len(proxies)
     if total == 0:
         return []
     eff_conc = min(max(1, int(concurrency)), max(1, int(settings.concurrency)))
-    sem = asyncio.Semaphore(eff_conc)
     target_ip_cache: dict[str, str] = {}
+    cached = cached_by_ip or {}
+
+    # Group proxies sharing the same non-empty exit_ip so each unique IP is probed once
+    groups: list[tuple[str, list[dict[str, Any]]]] = []
+    by_ip: dict[str, list[dict[str, Any]]] = {}
+    for p in proxies:
+        ip = str(p.get("exit_ip") or "").strip()
+        if ip:
+            if ip not in by_ip:
+                by_ip[ip] = []
+                groups.append((ip, by_ip[ip]))
+            by_ip[ip].append(p)
+        else:
+            groups.append(("", [p]))
+
     all_results: list[dict[str, Any]] = []
     pending_flush: list[dict[str, Any]] = []
     done = 0
     last_flush_ts = time.monotonic()
     flush_lock = asyncio.Lock()
+    to_probe_groups: list[tuple[str, list[dict[str, Any]]]] = []
 
-    async def worker(idx: int, p: dict[str, Any]) -> None:
+    def _expand_group_result(
+        ip: str,
+        members: list[dict[str, Any]],
+        base_res: dict[str, Any],
+        rep_id: Optional[int],
+        from_cache: bool = False,
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for m in members:
+            mid = int(m["id"])
+            out.append({
+                "proxy_id": mid,
+                "exit_ip": ip or str(m.get("exit_ip") or "").strip() or None,
+                "google_region": base_res.get("google_region"),
+                "meta_region": base_res.get("meta_region"),
+                "google_error": base_res.get("google_error"),
+                "meta_error": base_res.get("meta_error"),
+                "sent_cn": compute_sent_cn_status(base_res.get("google_region"), base_res.get("meta_region")),
+                "from_cache": from_cache,
+                "deduped": (not from_cache) and (rep_id is not None) and (mid != rep_id),
+            })
+        return out
+
+    async def _flush_items(items: list[dict[str, Any]], force: bool = False) -> None:
         nonlocal done, last_flush_ts
-        if cancel_event.is_set():
+        if not items:
             return
-        async with sem:
+        async with flush_lock:
+            done += len(items)
+            all_results.extend(items)
+            pending_flush.extend(items)
+            now_m = time.monotonic()
+            if on_batch_done and (
+                force
+                or done == len(items)
+                or len(pending_flush) >= 5
+                or (now_m - last_flush_ts) >= 0.5
+                or done >= total
+            ):
+                chunk = list(pending_flush)
+                pending_flush.clear()
+                last_flush_ts = now_m
+                on_batch_done(chunk, min(done, total), total)
+
+    # Emit cached IP hits immediately with zero network requests
+    cached_items: list[dict[str, Any]] = []
+    for ip, members in groups:
+        if ip and ip in cached:
+            cached_items.extend(_expand_group_result(ip, members, cached[ip], rep_id=None, from_cache=True))
+        else:
+            to_probe_groups.append((ip, members))
+    if cached_items:
+        await _flush_items(cached_items, force=True)
+
+    if not to_probe_groups or cancel_event.is_set():
+        return all_results
+
+    sem = asyncio.Semaphore(eff_conc)
+    retry_candidates: list[tuple[str, list[dict[str, Any]], dict[str, Any], int]] = []
+    retry_lock = asyncio.Lock()
+
+    async def _probe_group(
+        idx: int,
+        ip: str,
+        members: list[dict[str, Any]],
+        use_sem: asyncio.Semaphore,
+        skip_id: Optional[int] = None,
+        prev_res: Optional[dict[str, Any]] = None,
+        emit: bool = True,
+    ) -> tuple[dict[str, Any], int]:
+        rep = _pick_group_rep(members, skip_id=skip_id)
+        rep_id = int(rep["id"])
+        async with use_sem:
             if cancel_event.is_set():
-                return
-            # Light stagger to reduce Instagram burst throttling
+                return (prev_res or {"google_region": None, "meta_region": None, "google_error": "cancelled", "meta_error": "cancelled", "sent_cn": "unknown"}), rep_id
             if idx > 0 and idx % eff_conc != 0:
                 await asyncio.sleep(0.08 * (idx % eff_conc))
+            ex_g = prev_res.get("google_region") if prev_res else None
+            ex_m = prev_res.get("meta_region") if prev_res else None
+            need_g = ex_g is None
+            need_m = ex_m is None
             try:
                 res = await asyncio.wait_for(
-                    check_sent_cn_for_proxy(p, settings, target_ip_cache, cancel_event),
-                    timeout=28.0,
+                    check_sent_cn_for_proxy(
+                        rep,
+                        settings,
+                        target_ip_cache,
+                        cancel_event,
+                        check_google=need_g,
+                        check_meta=need_m,
+                        existing_google=ex_g,
+                        existing_meta=ex_m,
+                    ),
+                    timeout=32.0,
                 )
             except asyncio.TimeoutError:
                 res = {
-                    "proxy_id": int(p["id"]),
-                    "google_region": None,
-                    "meta_region": None,
-                    "google_error": "total timeout",
-                    "meta_error": "total timeout",
-                    "sent_cn": "unknown",
+                    "proxy_id": rep_id,
+                    "exit_ip": ip or None,
+                    "google_region": ex_g,
+                    "meta_region": ex_m,
+                    "google_error": "total timeout" if need_g else None,
+                    "meta_error": "total timeout" if need_m else None,
+                    "sent_cn": compute_sent_cn_status(ex_g, ex_m),
                 }
             except asyncio.CancelledError:
                 raise
 
-            async with flush_lock:
-                done += 1
-                all_results.append(res)
-                pending_flush.append(res)
-                now_m = time.monotonic()
-                if on_batch_done and (
-                    done == 1
-                    or len(pending_flush) >= 5
-                    or (now_m - last_flush_ts) >= 0.5
-                    or done == total
-                ):
-                    chunk = list(pending_flush)
-                    pending_flush.clear()
-                    last_flush_ts = now_m
-                    on_batch_done(chunk, done, total)
+        if emit:
+            expanded = _expand_group_result(ip, members, res, rep_id=rep_id, from_cache=False)
+            await _flush_items(expanded)
+            if retry_unknown_pass and res.get("sent_cn") == "unknown" and not cancel_event.is_set():
+                async with retry_lock:
+                    retry_candidates.append((ip, members, res, rep_id))
+        return res, rep_id
 
-    tasks = [asyncio.create_task(worker(i, p)) for i, p in enumerate(proxies)]
+    tasks = [
+        asyncio.create_task(_probe_group(i, ip, members, sem, emit=True))
+        for i, (ip, members) in enumerate(to_probe_groups)
+    ]
 
     async def _watch_cancel() -> None:
         await cancel_event.wait()
@@ -989,8 +1157,45 @@ async def check_sent_cn_batch(
             pass
 
     if pending_flush and on_batch_done:
-        on_batch_done(list(pending_flush), done, total)
+        chunk = list(pending_flush)
         pending_flush.clear()
+        on_batch_done(chunk, min(done, total), total)
+
+    # Pass 2: gently retry only the missing side(s) of unknown groups once after 1.5s
+    if retry_unknown_pass and retry_candidates and not cancel_event.is_set():
+        await asyncio.sleep(1.5)
+        retry_sem = asyncio.Semaphore(min(4, eff_conc))
+
+        async def _retry_one(i: int, ip: str, members: list[dict[str, Any]], prev_res: dict[str, Any], prev_rep_id: int) -> None:
+            if cancel_event.is_set():
+                return
+            res2, rep2_id = await _probe_group(i, ip, members, retry_sem, skip_id=prev_rep_id, prev_res=prev_res, emit=False)
+            if (res2.get("google_region") and not prev_res.get("google_region")) or (
+                res2.get("meta_region") and not prev_res.get("meta_region")
+            ):
+                expanded = _expand_group_result(ip, members, res2, rep_id=rep2_id, from_cache=False)
+                # Update all_results entries in place and emit fresh flush without double-counting done
+                by_pid = {it["proxy_id"]: it for it in expanded}
+                async with flush_lock:
+                    for idx_r, old in enumerate(all_results):
+                        if old["proxy_id"] in by_pid:
+                            all_results[idx_r] = by_pid[old["proxy_id"]]
+                    if on_batch_done:
+                        on_batch_done(expanded, min(done, total), total)
+
+        r_tasks = [
+            asyncio.create_task(_retry_one(i, ip, members, prev_res, prev_rep_id))
+            for i, (ip, members, prev_res, prev_rep_id) in enumerate(retry_candidates)
+        ]
+        r_watcher = asyncio.create_task(_watch_cancel())
+        try:
+            await asyncio.gather(*r_tasks, return_exceptions=True)
+        finally:
+            r_watcher.cancel()
+            try:
+                await r_watcher
+            except (asyncio.CancelledError, Exception):
+                pass
 
     return all_results
 
@@ -1080,10 +1285,14 @@ async def probe_batch(
                 )
                 res.google_region = cn.get("google_region")
                 res.meta_region = cn.get("meta_region")
+                res.google_error = cn.get("google_error")
+                res.meta_error = cn.get("meta_error")
                 res.sent_cn_checked = True
-            except Exception:
+            except Exception as exc:
                 res.google_region = None
                 res.meta_region = None
+                res.google_error = str(exc)[:80] or "timeout"
+                res.meta_error = str(exc)[:80] or "timeout"
                 res.sent_cn_checked = True
         return res
 

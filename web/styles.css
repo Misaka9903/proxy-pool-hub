@@ -923,6 +923,7 @@ code {
 .proxy-table:not(.is-custom-widths) th[data-col="latency"],
 .proxy-table:not(.is-custom-widths) th[data-col="anon"],
 .proxy-table:not(.is-custom-widths) th[data-col="res"],
+.proxy-table:not(.is-custom-widths) th[data-col="sent_cn"],
 .proxy-table:not(.is-custom-widths) th[data-col="actions"] {
   width: 1%;
   white-space: nowrap;
@@ -940,9 +941,71 @@ code {
   max-width: 185px;
 }
 
+.proxy-table thead th[data-col="actions"] {
+  position: sticky;
+  top: 0;
+  right: 0;
+  z-index: 5;
+  background: var(--surface-alt);
+  border-left: 1px solid var(--border);
+  width: 138px;
+  min-width: 138px;
+}
+
 .proxy-table td[data-col="actions"] {
+  position: sticky;
+  right: 0;
+  z-index: 2;
+  background: var(--surface);
+  border-left: 1px solid var(--border);
+  width: 138px;
+  min-width: 138px;
   overflow: visible;
   white-space: nowrap;
+}
+
+.proxy-table tbody tr:hover td[data-col="actions"] {
+  background: var(--surface-alt);
+}
+
+.proxy-table tbody tr.is-checked td[data-col="actions"] {
+  background: #f5f6fe;
+}
+
+[data-theme="dark"] .proxy-table tbody tr.is-checked td[data-col="actions"] {
+  background: #1b2541;
+}
+
+.proxy-table tbody tr.is-checked:hover td[data-col="actions"] {
+  background: #eef0fd;
+}
+
+[data-theme="dark"] .proxy-table tbody tr.is-checked:hover td[data-col="actions"] {
+  background: #202c4d;
+}
+
+.proxy-table tbody tr.is-selected td[data-col="actions"] {
+  background: #eef2ff;
+}
+
+[data-theme="dark"] .proxy-table tbody tr.is-selected td[data-col="actions"] {
+  background: #212c4f;
+}
+
+.table-scroll.has-right-shadow .proxy-table th[data-col="actions"] {
+  box-shadow: -6px 0 12px -6px rgba(15, 23, 42, 0.14), 0 1px 0 var(--border);
+}
+
+.table-scroll.has-right-shadow .proxy-table td[data-col="actions"] {
+  box-shadow: -6px 0 12px -6px rgba(15, 23, 42, 0.14);
+}
+
+[data-theme="dark"] .table-scroll.has-right-shadow .proxy-table th[data-col="actions"] {
+  box-shadow: -8px 0 14px -4px rgba(0, 0, 0, 0.48), 0 1px 0 var(--border);
+}
+
+[data-theme="dark"] .table-scroll.has-right-shadow .proxy-table td[data-col="actions"] {
+  box-shadow: -8px 0 14px -4px rgba(0, 0, 0, 0.48);
 }
 
 .proxy-table thead th {
@@ -958,7 +1021,7 @@ code {
   text-align: left;
   padding: 0 12px;
   white-space: nowrap;
-  z-index: 2;
+  z-index: 3;
   user-select: none;
   box-shadow: 0 1px 0 var(--border);
 }

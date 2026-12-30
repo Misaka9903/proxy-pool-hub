@@ -154,6 +154,13 @@
     });
   }
 
+  function updateTableStickyShadow() {
+    const el = $("table-scroll");
+    if (!el) return;
+    const hasMoreRight = (el.scrollWidth - el.clientWidth - el.scrollLeft) > 2;
+    el.classList.toggle("has-right-shadow", hasMoreRight);
+  }
+
   function applyColWidths(widths) {
     const table = $("proxy-table");
     if (!table) return;
@@ -166,11 +173,15 @@
       allThs.forEach((th) => {
         th.style.width = "";
       });
+      requestAnimationFrame(updateTableStickyShadow);
       return;
     }
     table.classList.add("is-custom-widths");
     const visibleThs = allThs.filter((th) => isColVisible(th.dataset.col));
-    const fillerKey = visibleThs.length > 0 ? visibleThs[visibleThs.length - 1].dataset.col : null;
+    const nonActionVisible = visibleThs.filter((th) => th.dataset.col !== "actions" && th.dataset.col !== "check");
+    const fillerKey = nonActionVisible.length > 0
+      ? nonActionVisible[nonActionVisible.length - 1].dataset.col
+      : (visibleThs.length > 0 ? visibleThs[visibleThs.length - 1].dataset.col : null);
     let sumW = 0;
     allThs.forEach((th) => {
       const key = th.dataset.col;
@@ -181,12 +192,13 @@
       const w = key === "check"
         ? 40
         : (key === "actions"
-            ? Math.max(138, Math.round(Number(widths[key] || DEFAULT_COL_WIDTHS.actions || 138)))
+            ? 138
             : Math.max(56, Math.round(Number(widths[key] || DEFAULT_COL_WIDTHS[key] || 110))));
       sumW += w;
       th.style.width = key === fillerKey ? "" : `${w}px`;
     });
     table.style.width = `${sumW}px`;
+    requestAnimationFrame(updateTableStickyShadow);
   }
 
   const FILTER_FUNNEL_SVG = `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 3.2h11.6L9.4 8.3v3.8l-2.8 1.4V8.3L2.2 3.2z"/></svg>`;
@@ -749,8 +761,11 @@
     return `<span class="badge ${cls}">${label}</span>`;
   }
 
-  function fmtRegionMiniTag(prefix, code) {
-    if (!code) return `<span class="region-tag is-unk">${prefix}:—</span>`;
+  function fmtRegionMiniTag(prefix, code, err = "") {
+    if (!code) {
+      if (err) return `<span class="region-tag is-cn" title="${esc(err)}">${prefix}:✕</span>`;
+      return `<span class="region-tag is-unk">${prefix}:—</span>`;
+    }
     const c = String(code).toUpperCase();
     const cls = c === "CN" ? "is-cn" : "is-ok";
     return `<span class="region-tag ${cls}">${prefix}:${esc(c)}</span>`;
@@ -759,16 +774,20 @@
   function fmtSentCnCell(r) {
     const g = r.google_region || "";
     const m = r.meta_region || "";
+    const ge = r.google_error || "";
+    const me = r.meta_error || "";
     const st = r.sent_cn || ((g === "CN" && m === "CN") ? "both" : ((g === "CN" || m === "CN") ? "partial" : ((g && m) ? "clean" : "unknown")));
     const checkedAt = r.sent_cn_checked_at ? `检测于 ${r.sent_cn_checked_at}` : "尚未检测送中";
-    const tip = `${checkedAt} · Google(YouTube GL): ${g || "未知"} · Meta(Instagram): ${m || "未知"}`;
-    const badgeLabel = (st === "unknown" && (g || m || r.sent_cn_checked_at))
+    const gTip = g || (ge ? `失败(${ge})` : "未知");
+    const mTip = m || (me ? `失败(${me})` : "未知");
+    const tip = `${checkedAt} · Google(YouTube GL): ${gTip} · Meta(Instagram): ${mTip}`;
+    const badgeLabel = (st === "unknown" && (g || m || ge || me || r.sent_cn_checked_at))
       ? `<span class="badge badge-sent-unknown">未知</span>`
       : fmtSentCnBadge(st);
     return `
       <div class="sent-cn-cell" title="${esc(tip)}">
         ${badgeLabel}
-        <div class="sent-cn-regions">${fmtRegionMiniTag("G", g)}${fmtRegionMiniTag("M", m)}</div>
+        <div class="sent-cn-regions">${fmtRegionMiniTag("G", g, ge)}${fmtRegionMiniTag("M", m, me)}</div>
       </div>
     `;
   }
@@ -947,8 +966,21 @@
     // Dual-lane: verify-selected stays enabled whenever at least one lane is free!
     $("btn-verify-selected").disabled = state.pubRunning && state.subRunning;
     if ($("btn-check-sent-cn")) $("btn-check-sent-cn").disabled = state.pubRunning && state.subRunning;
+    const retryBtn = $("btn-retry-sent-cn-unknown");
+    if (retryBtn) {
+      const unkCnt = Number(s.sent_cn_unknown_checked || 0);
+      retryBtn.hidden = unkCnt <= 0;
+      retryBtn.disabled = state.pubRunning && state.subRunning;
+      retryBtn.textContent = unkCnt > 0 ? `重测未知 (${unkCnt})` : "重测未知";
+    }
     if ($("chk-auto-sent-cn") && data.probe_options) {
       $("chk-auto-sent-cn").checked = Boolean(data.probe_options.auto_check_sent_cn);
+    }
+    if ($("sel-sent-cn-recheck") && data.probe_options && document.activeElement !== $("sel-sent-cn-recheck")) {
+      const rv = String(data.probe_options.sent_cn_recheck_hours ?? 0);
+      if (Array.from($("sel-sent-cn-recheck").options).some((o) => o.value === rv)) {
+        $("sel-sent-cn-recheck").value = rv;
+      }
     }
     $("btn-verify-all").disabled = state.pubRunning;
     $("btn-cancel").disabled = !state.isRunning;
@@ -1288,6 +1320,7 @@
     }).join("");
     updateSelectionUi();
     applyColWidths(loadColWidths());
+    requestAnimationFrame(updateTableStickyShadow);
   }
 
   function renderGateways(payload) {
@@ -1711,9 +1744,9 @@
         <div class="kv-k">出口属性</div><div class="kv-v">${fmtResType(d.residential_type)}</div>
         <div class="kv-k">出口 IP</div><div class="kv-v mono">${esc(d.exit_ip || "—")}</div>
         <div class="kv-k">地区</div><div class="kv-v">${esc([d.country_name || d.country_code, d.region, d.city].filter(Boolean).join(" / ") || "—")}</div>
-        <div class="kv-k">送中状态</div><div class="kv-v">${(d.sent_cn === "unknown" && (d.google_region || d.meta_region || d.sent_cn_checked_at)) ? `<span class="badge badge-sent-unknown">未知</span>` : fmtSentCnBadge(d.sent_cn || "unknown")}</div>
-        <div class="kv-k">Google (GL)</div><div class="kv-v">${fmtRegionMiniTag("YT", d.google_region)} ${d.google_region ? esc(fmtCountryLabel(d.google_region)) : `<span class="muted-small">未识别 / 未检测</span>`}</div>
-        <div class="kv-k">Meta (IG)</div><div class="kv-v">${fmtRegionMiniTag("IG", d.meta_region)} ${d.meta_region ? esc(fmtCountryLabel(d.meta_region)) : `<span class="muted-small">未识别 / 未检测</span>`}</div>
+        <div class="kv-k">送中状态</div><div class="kv-v">${(d.sent_cn === "unknown" && (d.google_region || d.meta_region || d.google_error || d.meta_error || d.sent_cn_checked_at)) ? `<span class="badge badge-sent-unknown">未知</span>` : fmtSentCnBadge(d.sent_cn || "unknown")}</div>
+        <div class="kv-k">Google (GL)</div><div class="kv-v">${fmtRegionMiniTag("YT", d.google_region, d.google_error)} ${d.google_region ? esc(fmtCountryLabel(d.google_region)) : (d.google_error ? `<span style="color:var(--danger);font-size:11.5px">${esc(d.google_error)}</span>` : `<span class="muted-small">未识别 / 未检测</span>`)}</div>
+        <div class="kv-k">Meta (IG)</div><div class="kv-v">${fmtRegionMiniTag("IG", d.meta_region, d.meta_error)} ${d.meta_region ? esc(fmtCountryLabel(d.meta_region)) : (d.meta_error ? `<span style="color:var(--danger);font-size:11.5px">${esc(d.meta_error)}</span>` : `<span class="muted-small">未识别 / 未检测</span>`)}</div>
         ${d.sent_cn_checked_at ? `<div class="kv-k">送中检测时间</div><div class="kv-v">${esc(d.sent_cn_checked_at)}</div>` : ""}
         <div class="kv-k">ASN</div><div class="kv-v">${esc(d.asn || "—")}</div>
         <div class="kv-k">ISP / 组织</div><div class="kv-v">${esc(d.isp || d.org || "—")}</div>
@@ -1725,6 +1758,15 @@
       </div>
       <div class="hist-title">验证历史（最近 20 次）</div>
       ${histHtml}
+      ${Array.isArray(d.sent_cn_history) && d.sent_cn_history.length ? `
+        <div class="hist-title" style="margin-top:14px">送中漂移记录（最近 ${d.sent_cn_history.length} 次）</div>
+        ${d.sent_cn_history.map((ch) => `
+          <div class="hist-item">
+            <span>${esc((ch.ts || "").slice(5))} · ${esc(ch.detail || "")}</span>
+            <span class="mono">${esc(ch.old_sent_cn)} → <b>${esc(ch.new_sent_cn)}</b></span>
+          </div>
+        `).join("")}
+      ` : ""}
     `;
   }
 
@@ -2019,6 +2061,7 @@
     $("gw-country").value = existing ? existing.country_filter : "";
     $("gw-maxlat").value = existing ? existing.max_latency_ms : 0;
     if ($("gw-exclude-sent-cn")) $("gw-exclude-sent-cn").value = existing ? (existing.exclude_sent_cn || "") : "";
+    updateGwSentCnHint();
     $("gw-retries").value = existing ? existing.max_retries : 3;
     $("gw-pinned").value = existing && existing.pinned_proxy_id ? existing.pinned_proxy_id : "";
     if ($("gw-pin-fallback")) $("gw-pin-fallback").checked = existing ? Boolean(existing.pinned_fallback) : true;
@@ -2033,6 +2076,58 @@
     }
     renderGwPickerChips();
     $("gw-modal").hidden = false;
+  }
+
+  function updateGwSentCnHint() {
+    const hint = $("gw-sent-cn-hint");
+    const sel = $("gw-exclude-sent-cn");
+    if (!hint || !sel) return;
+    const val = sel.value || "";
+    const unchecked = Number(state.lastStats?.sent_cn_unchecked_valid || 0);
+    if (["any", "google", "meta"].includes(val) && unchecked > 0) {
+      hint.textContent = `提示：当前有 ${unchecked} 个可用节点尚未检测送中，此选项会保留未检测节点；如需严格过滤请改选「仅双正常」。`;
+      hint.hidden = false;
+    } else {
+      hint.hidden = true;
+    }
+  }
+
+  async function openSentCnHistoryModal() {
+    $("sent-cn-history-modal").hidden = false;
+    await loadSentCnHistory();
+  }
+
+  async function loadSentCnHistory() {
+    const box = $("sent-cn-history-body");
+    if (!box) return;
+    try {
+      const res = await api("/api/sent-cn/history?limit=200");
+      const logs = res.logs || [];
+      if (!logs.length) {
+        box.innerHTML = `<div class="empty-state" style="padding:26px"><div class="empty-desc">暂无送中状态漂移记录（节点 Google / Meta 判定发生变化时会自动记入此处）</div></div>`;
+        return;
+      }
+      const stLbl = { clean: "双正常", partial: "半送中", both: "全送中", unknown: "未知" };
+      box.innerHTML = logs.map((lg) => {
+        const isBad = lg.new_sent_cn === "partial" || lg.new_sent_cn === "both";
+        return `
+        <div class="hist-item" style="margin:0;border-radius:0;border-bottom:1px solid var(--border);padding:8px 10px;align-items:center">
+          <div style="min-width:0;flex:1">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span class="mono" style="color:var(--text-soft)">${esc((lg.ts || "").slice(5))}</span>
+              <span class="badge badge-proto">${esc(lg.node_label || `#${lg.proxy_id}`)}</span>
+              <span class="badge ${isBad ? "badge-failed" : "badge-valid"}">${esc(stLbl[lg.old_sent_cn] || lg.old_sent_cn)} → ${esc(stLbl[lg.new_sent_cn] || lg.new_sent_cn)}</span>
+            </div>
+            <div class="mono" style="margin-top:3px;font-size:11.5px;overflow-wrap:anywhere">
+              ${esc(lg.detail || "")}${lg.exit_ip ? ` <span class="muted-small">· 出口 ${esc(lg.exit_ip)}</span>` : ""}
+            </div>
+          </div>
+        </div>
+      `;
+      }).join("");
+    } catch (e) {
+      box.innerHTML = `<div class="source-err" style="padding:12px">加载失败: ${esc(e.message)}</div>`;
+    }
   }
 
   async function openIpLogsModal(gatewayId = 0, gwName = "") {
@@ -2218,8 +2313,12 @@
       $("btn-toggle-sidebar").addEventListener("click", () => {
         const collapsed = sb.classList.toggle("is-collapsed");
         localStorage.setItem("rpp_sidebar_collapsed", collapsed ? "1" : "0");
+        setTimeout(updateTableStickyShadow, 220);
       });
     }
+    const tsEl = $("table-scroll");
+    if (tsEl) tsEl.addEventListener("scroll", updateTableStickyShadow, { passive: true });
+    window.addEventListener("resize", updateTableStickyShadow, { passive: true });
     const triggerQuickSearch = () => {
       switchTab("pool");
       const qEl = $("filter-q");
@@ -2245,7 +2344,7 @@
         closeRowActionMenu();
         closeDetailDrawer();
         closeSubDetailDrawer();
-        for (const mid of ["export-modal", "gw-modal", "iplogs-modal", "toml-modal"]) {
+        for (const mid of ["export-modal", "gw-modal", "iplogs-modal", "sent-cn-history-modal", "toml-modal"]) {
           const m = $(mid);
           if (m && !m.hidden) m.hidden = true;
         }
@@ -2445,7 +2544,7 @@
       const ids = Array.from(state.checkedIds);
       let scope = "selected";
       if (!ids.length) {
-        if (!window.confirm("未勾选具体节点，是否对池内全部可用节点批量检测送中（Google / Meta）？\n（每节点额外发送 2 个轻量 HTTPS 请求）")) {
+        if (!window.confirm("未勾选具体节点，是否对池内全部可用节点批量检测送中（Google / Meta）？\n（将按出口 IP 自动去重并复用短 TTL 缓存）")) {
           return;
         }
         scope = "valid";
@@ -2462,6 +2561,44 @@
         if (!e.authRequired) toast(`启动失败: ${e.message}`);
       }
     });
+
+    $("btn-retry-sent-cn-unknown").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/actions/check-sent-cn", {
+          method: "POST",
+          body: JSON.stringify({ ids: [], scope: "retry_unknown", bypass_cache: true }),
+        });
+        toast(res.message || "已开始重测未知节点");
+        await refreshAll(false);
+        schedulePoll();
+      } catch (e) {
+        if (!e.authRequired) toast(`启动失败: ${e.message}`);
+      }
+    });
+
+    $("btn-open-sent-cn-history").addEventListener("click", openSentCnHistoryModal);
+    $("btn-refresh-sent-cn-history").addEventListener("click", loadSentCnHistory);
+    $("btn-clear-sent-cn-history").addEventListener("click", async () => {
+      await api("/api/sent-cn/history/clear", { method: "POST" });
+      toast("已清空送中漂移记录");
+      await loadSentCnHistory();
+    });
+
+    $("sel-sent-cn-recheck").addEventListener("change", async (e) => {
+      const hrs = Number(e.target.value) || 0;
+      try {
+        const res = await api("/api/settings/probe", {
+          method: "POST",
+          body: JSON.stringify({ sent_cn_recheck_hours: hrs }),
+        });
+        toast(hrs > 0 ? `已开启：每 ${hrs} 小时复检可用订阅节点送中` : "已关闭定时送中复检");
+        if (res.probe_options) e.target.value = String(res.probe_options.sent_cn_recheck_hours ?? 0);
+      } catch (err) {
+        if (!err.authRequired) toast(`保存失败: ${err.message}`);
+      }
+    });
+
+    $("gw-exclude-sent-cn").addEventListener("change", updateGwSentCnHint);
 
     $("chk-auto-sent-cn").addEventListener("change", async (e) => {
       const enabled = Boolean(e.target.checked);

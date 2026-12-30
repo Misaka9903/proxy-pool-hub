@@ -88,6 +88,8 @@ class ProxyDatabase:
                 expires_at TEXT,
                 google_region TEXT,
                 meta_region TEXT,
+                google_error TEXT,
+                meta_error TEXT,
                 sent_cn_checked_at TEXT,
                 UNIQUE(protocol, host, port)
             );
@@ -159,6 +161,31 @@ class ProxyDatabase:
             );
             CREATE INDEX IF NOT EXISTS idx_ip_change_logs_gw ON ip_change_logs(gateway_id, id DESC);
 
+            CREATE TABLE IF NOT EXISTS sent_cn_ip_cache (
+                exit_ip TEXT PRIMARY KEY,
+                google_region TEXT,
+                meta_region TEXT,
+                google_error TEXT,
+                meta_error TEXT,
+                checked_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sent_cn_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                proxy_id INTEGER,
+                node_label TEXT,
+                exit_ip TEXT,
+                old_google TEXT,
+                new_google TEXT,
+                old_meta TEXT,
+                new_meta TEXT,
+                old_sent_cn TEXT,
+                new_sent_cn TEXT,
+                detail TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_sent_cn_history_proxy ON sent_cn_history(proxy_id, id DESC);
+
             CREATE TABLE IF NOT EXISTS kv_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -209,6 +236,8 @@ class ProxyDatabase:
             ("bridge_port", "INTEGER"),
             ("google_region", "TEXT"),
             ("meta_region", "TEXT"),
+            ("google_error", "TEXT"),
+            ("meta_error", "TEXT"),
             ("sent_cn_checked_at", "TEXT"),
         ]
         for col, ddl in migrations:
@@ -260,6 +289,8 @@ class ProxyDatabase:
                     expires_at TEXT,
                     google_region TEXT,
                     meta_region TEXT,
+                    google_error TEXT,
+                    meta_error TEXT,
                     sent_cn_checked_at TEXT
                 );
                 INSERT INTO proxies_new (
@@ -268,14 +299,14 @@ class ProxyDatabase:
                     region, city, asn, org, isp, is_hosting, is_mobile, is_proxy_flag,
                     fail_count, success_count, last_error, notes, node_name, origin, raw_config,
                     bridge_port, first_seen_at, last_seen_at, last_checked_at, expires_at,
-                    google_region, meta_region, sent_cn_checked_at
+                    google_region, meta_region, google_error, meta_error, sent_cn_checked_at
                 ) SELECT
                     id, protocol, host, port, username, password, source_id, status,
                     exit_ip, latency_ms, anonymity, residential_type, country_code, country_name,
                     region, city, asn, org, isp, is_hosting, is_mobile, is_proxy_flag,
                     fail_count, success_count, last_error, notes, node_name, origin, raw_config,
                     bridge_port, first_seen_at, last_seen_at, last_checked_at, expires_at,
-                    google_region, meta_region, sent_cn_checked_at
+                    google_region, meta_region, google_error, meta_error, sent_cn_checked_at
                 FROM proxies;
                 DROP TABLE proxies;
                 ALTER TABLE proxies_new RENAME TO proxies;
@@ -932,6 +963,8 @@ class ProxyDatabase:
                             expires_at = CASE WHEN origin = 'subscription' THEN NULL ELSE ? END,
                             google_region = CASE WHEN ? THEN ? ELSE google_region END,
                             meta_region = CASE WHEN ? THEN ? ELSE meta_region END,
+                            google_error = CASE WHEN ? THEN ? ELSE google_error END,
+                            meta_error = CASE WHEN ? THEN ? ELSE meta_error END,
                             sent_cn_checked_at = CASE WHEN ? THEN ? ELSE sent_cn_checked_at END
                         WHERE id = ?
                         """,
@@ -958,6 +991,10 @@ class ProxyDatabase:
                             1 if r.sent_cn_checked else 0,
                             normalize_region_code(r.meta_region),
                             1 if r.sent_cn_checked else 0,
+                            None if normalize_region_code(r.google_region) else ((r.google_error or "")[:120] or None),
+                            1 if r.sent_cn_checked else 0,
+                            None if normalize_region_code(r.meta_region) else ((r.meta_error or "")[:120] or None),
+                            1 if r.sent_cn_checked else 0,
                             ts if r.sent_cn_checked else None,
                             r.proxy_id,
                         ),
@@ -983,28 +1020,179 @@ class ProxyDatabase:
                 )
             self._conn.commit()
 
-    def update_sent_cn_results(self, items: list[dict[str, Any]]) -> None:
+    def get_recent_sent_cn_by_ips(self, ips: list[str], ttl_minutes: int = 180) -> dict[str, dict[str, Any]]:
+        if ttl_minutes <= 0:
+            return {}
+        unique = [str(ip).strip() for ip in dict.fromkeys(ips) if ip and str(ip).strip()]
+        if not unique:
+            return {}
+        cutoff = (datetime.now(LOCAL_TZ) - timedelta(minutes=int(ttl_minutes))).strftime("%Y-%m-%d %H:%M:%S")
+        out: dict[str, dict[str, Any]] = {}
+        with self._lock:
+            for i in range(0, len(unique), 400):
+                chunk = unique[i : i + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"""
+                    SELECT exit_ip, google_region, meta_region, google_error, meta_error, checked_at
+                    FROM sent_cn_ip_cache
+                    WHERE exit_ip IN ({placeholders}) AND checked_at >= ?
+                    """,
+                    [*chunk, cutoff],
+                ).fetchall()
+                for r in rows:
+                    d = dict(r)
+                    st = compute_sent_cn_status(d.get("google_region"), d.get("meta_region"))
+                    if st == "unknown":
+                        continue
+                    d["sent_cn"] = st
+                    out[str(d["exit_ip"])] = d
+        return out
+
+    def save_sent_cn_ip_cache(self, items: list[dict[str, Any]]) -> None:
         if not items:
             return
         ts = now_iso()
         with self._lock:
             for it in items:
-                pid = int(it.get("proxy_id") or 0)
-                if pid <= 0:
+                ip = str(it.get("exit_ip") or "").strip()
+                if not ip:
                     continue
                 g = normalize_region_code(it.get("google_region"))
                 m = normalize_region_code(it.get("meta_region"))
+                st = compute_sent_cn_status(g, m)
+                if st == "unknown":
+                    continue
+                g_err = None if g else ((str(it.get("google_error") or "").strip()[:120]) or None)
+                m_err = None if m else ((str(it.get("meta_error") or "").strip()[:120]) or None)
+                self._conn.execute(
+                    """
+                    INSERT INTO sent_cn_ip_cache (exit_ip, google_region, meta_region, google_error, meta_error, checked_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(exit_ip) DO UPDATE SET
+                        google_region = excluded.google_region,
+                        meta_region = excluded.meta_region,
+                        google_error = excluded.google_error,
+                        meta_error = excluded.meta_error,
+                        checked_at = excluded.checked_at
+                    """,
+                    (ip, g, m, g_err, m_err, ts),
+                )
+            self._conn.commit()
+
+    def get_sent_cn_history(self, limit: int = 200, proxy_id: int = 0) -> list[dict[str, Any]]:
+        limit = max(1, min(500, int(limit)))
+        with self._lock:
+            if proxy_id > 0:
+                rows = self._conn.execute(
+                    "SELECT * FROM sent_cn_history WHERE proxy_id = ? ORDER BY id DESC LIMIT ?",
+                    (int(proxy_id), limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM sent_cn_history ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def clear_sent_cn_history(self) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM sent_cn_history")
+            self._conn.commit()
+
+    def get_unknown_sent_cn_proxy_ids(self, only_previously_checked: bool = True, limit: int = 500) -> list[int]:
+        cond = f"status = 'valid' AND ({_SENT_CN_EXPR}) = 'unknown'"
+        if only_previously_checked:
+            cond += " AND sent_cn_checked_at IS NOT NULL"
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT id FROM proxies WHERE {cond} ORDER BY COALESCE(latency_ms, 999999) ASC LIMIT ?",
+                (max(1, min(5000, int(limit))),),
+            ).fetchall()
+        return [int(r["id"]) for r in rows]
+
+    def update_sent_cn_results(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not items:
+            return []
+        ts = now_iso()
+        drifts: list[dict[str, Any]] = []
+        cache_candidates: list[dict[str, Any]] = []
+        with self._lock:
+            for it in items:
+                pid = int(it.get("proxy_id") or 0)
+                if pid <= 0:
+                    continue
+                prev = self._conn.execute(
+                    "SELECT id, protocol, host, port, node_name, exit_ip, google_region, meta_region FROM proxies WHERE id = ?",
+                    (pid,),
+                ).fetchone()
+                g = normalize_region_code(it.get("google_region"))
+                m = normalize_region_code(it.get("meta_region"))
+                g_err = None if g else ((str(it.get("google_error") or "").strip()[:120]) or None)
+                m_err = None if m else ((str(it.get("meta_error") or "").strip()[:120]) or None)
+                new_st = compute_sent_cn_status(g, m)
+
                 self._conn.execute(
                     """
                     UPDATE proxies SET
                         google_region = ?,
                         meta_region = ?,
+                        google_error = ?,
+                        meta_error = ?,
                         sent_cn_checked_at = ?
                     WHERE id = ?
                     """,
-                    (g, m, ts, pid),
+                    (g, m, g_err, m_err, ts, pid),
                 )
+
+                eff_ip = str(it.get("exit_ip") or (prev["exit_ip"] if prev else "") or "").strip()
+                if eff_ip and new_st != "unknown":
+                    cache_candidates.append({
+                        "exit_ip": eff_ip,
+                        "google_region": g,
+                        "meta_region": m,
+                        "google_error": g_err,
+                        "meta_error": m_err,
+                    })
+
+                if prev is not None:
+                    old_g = normalize_region_code(prev["google_region"])
+                    old_m = normalize_region_code(prev["meta_region"])
+                    old_st = compute_sent_cn_status(old_g, old_m)
+                    if old_st != "unknown" and new_st != "unknown" and (old_g != g or old_m != m or old_st != new_st):
+                        nm = prev["node_name"] or f"{prev['protocol']}://{prev['host']}:{prev['port']}"
+                        detail = f"G:{old_g or '—'}→{g or '—'} / M:{old_m or '—'}→{m or '—'}"
+                        cur = self._conn.execute(
+                            """
+                            INSERT INTO sent_cn_history (
+                                ts, proxy_id, node_label, exit_ip,
+                                old_google, new_google, old_meta, new_meta,
+                                old_sent_cn, new_sent_cn, detail
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (ts, pid, str(nm)[:120], eff_ip[:64], old_g, g, old_m, m, old_st, new_st, detail[:160]),
+                        )
+                        rid = cur.lastrowid
+                        if rid and rid % 50 == 0:
+                            self._conn.execute(
+                                "DELETE FROM sent_cn_history WHERE id <= (SELECT MAX(id) - 500 FROM sent_cn_history)"
+                            )
+                        drifts.append({
+                            "proxy_id": pid,
+                            "node_label": str(nm)[:120],
+                            "exit_ip": eff_ip,
+                            "old_google": old_g,
+                            "new_google": g,
+                            "old_meta": old_m,
+                            "new_meta": m,
+                            "old_sent_cn": old_st,
+                            "new_sent_cn": new_st,
+                            "detail": detail,
+                        })
             self._conn.commit()
+        if cache_candidates:
+            self.save_sent_cn_ip_cache(cache_candidates)
+        return drifts
 
     def expire_stale(self) -> int:
         ts = now_iso()
@@ -1144,7 +1332,7 @@ class ProxyDatabase:
     def get_stats(self) -> dict[str, Any]:
         with self._lock:
             row = self._conn.execute(
-                """
+                f"""
                 SELECT
                     COUNT(*) AS total,
                     SUM(CASE WHEN status='valid' THEN 1 ELSE 0 END) AS valid,
@@ -1152,6 +1340,8 @@ class ProxyDatabase:
                     SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS pending,
                     SUM(CASE WHEN status='expired' THEN 1 ELSE 0 END) AS expired,
                     SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed,
+                    SUM(CASE WHEN status='valid' AND ({_SENT_CN_EXPR}) = 'unknown' AND sent_cn_checked_at IS NOT NULL THEN 1 ELSE 0 END) AS sent_cn_unknown_checked,
+                    SUM(CASE WHEN status='valid' AND sent_cn_checked_at IS NULL THEN 1 ELSE 0 END) AS sent_cn_unchecked_valid,
                     AVG(CASE WHEN status='valid' AND latency_ms IS NOT NULL THEN latency_ms ELSE NULL END) AS avg_latency
                 FROM proxies
                 """
@@ -1164,6 +1354,8 @@ class ProxyDatabase:
             "pending": int(row["pending"] or 0),
             "expired": int(row["expired"] or 0),
             "failed": int(row["failed"] or 0),
+            "sent_cn_unknown_checked": int(row["sent_cn_unknown_checked"] or 0),
+            "sent_cn_unchecked_valid": int(row["sent_cn_unchecked_valid"] or 0),
             "avg_latency_ms": round(avg_lat) if avg_lat is not None else None,
         }
 
@@ -1239,8 +1431,13 @@ class ProxyDatabase:
                 "SELECT checked_at, ok, latency_ms, exit_ip, anonymity, error FROM probe_history WHERE proxy_id = ? ORDER BY id DESC LIMIT 20",
                 (proxy_id,),
             ).fetchall()
+            cn_hist = self._conn.execute(
+                "SELECT ts, exit_ip, old_google, new_google, old_meta, new_meta, old_sent_cn, new_sent_cn, detail FROM sent_cn_history WHERE proxy_id = ? ORDER BY id DESC LIMIT 10",
+                (proxy_id,),
+            ).fetchall()
         d = _hydrate_proxy_row(row)
         d["history"] = [dict(h) for h in hist]
+        d["sent_cn_history"] = [dict(h) for h in cn_hist]
         return d
 
     def get_distinct_sources_in_db(self) -> list[str]:

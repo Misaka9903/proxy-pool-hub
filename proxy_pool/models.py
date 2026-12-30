@@ -135,4 +135,6 @@ class ProbeResult:
     geo: Optional[dict] = None
     google_region: Optional[str] = None
     meta_region: Optional[str] = None
+    google_error: Optional[str] = None
+    meta_error: Optional[str] = None
     sent_cn_checked: bool = False

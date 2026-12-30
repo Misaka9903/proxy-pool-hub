@@ -304,7 +304,9 @@
               <div class="action-left">
                 <button class="btn btn-primary" id="btn-run-pipeline" type="button">运行自动流水线</button>
                 <button class="btn" id="btn-verify-selected" type="button">验证选中</button>
-                <button class="btn" id="btn-check-sent-cn" type="button" title="检测选中节点（无勾选时检测全部可用节点）的 Google (YouTube GL) 与 Meta (Instagram) 归属，识别送中 / 半送中">检测送中</button>
+                <button class="btn" id="btn-check-sent-cn" type="button" title="检测选中节点（无勾选时检测全部可用节点）的 Google (YouTube GL) 与 Meta (Instagram) 归属，识别送中 / 半送中（自动按出口 IP 去重并复用短 TTL 缓存）">检测送中</button>
+                <button class="btn" id="btn-retry-sent-cn-unknown" type="button" hidden title="仅重测已检测但结果为未知（超时/限流）的可用节点，跳过缓存">重测未知</button>
+                <button class="btn" id="btn-open-sent-cn-history" type="button" title="查看节点/IP 的送中状态漂移历史记录">送中漂移</button>
                 <button class="btn" id="btn-copy-selected" type="button" title="将勾选的多条节点按行复制到剪贴板">复制选中</button>
                 <button class="btn" id="btn-verify-all" type="button">验证全部</button>
                 <button class="btn" id="btn-open-export" type="button">导出</button>
@@ -315,6 +317,12 @@
                   <input type="checkbox" id="chk-auto-sent-cn" />
                   <span>测速顺带查送中</span>
                 </label>
+                <select class="select select-compact" id="sel-sent-cn-recheck" title="定期复检可用订阅节点的送中状态（独立订阅队列，跳过缓存）">
+                  <option value="0">不定时复检送中</option>
+                  <option value="6">每 6 小时复检送中</option>
+                  <option value="12">每 12 小时复检送中</option>
+                  <option value="24">每 24 小时复检送中</option>
+                </select>
                 <button class="btn btn-danger-outline" id="btn-cancel" type="button" disabled>取消任务</button>
               </div>
             </div>
@@ -934,6 +942,7 @@
               <option value="meta">排除 Meta 送中</option>
               <option value="strict_clean">仅双正常（Google &amp; Meta 均非 CN）</option>
             </select>
+            <div class="muted-small" id="gw-sent-cn-hint" hidden style="margin-top:4px;color:var(--warn)"></div>
           </div>
         </div>
 
@@ -1021,6 +1030,29 @@
       </div>
       <div class="modal-footer">
         <button class="btn" data-close-modal="iplogs-modal" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Sent-to-CN Drift History Modal -->
+  <div class="modal-backdrop" id="sent-cn-history-modal" hidden>
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3 id="sent-cn-history-title">送中状态漂移记录</h3>
+        <button class="btn-text" data-close-modal="sent-cn-history-modal" type="button">关闭</button>
+      </div>
+      <div class="modal-body" style="padding-top:8px">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
+          <span class="muted-small">记录同一节点/出口 IP 在 Google (YouTube GL) 或 Meta (Instagram) 判定上的变化历史；漂移为送中时若已开启告警会自动推送。</span>
+          <div style="display:flex;gap:6px">
+            <button class="btn" id="btn-refresh-sent-cn-history" type="button">刷新</button>
+            <button class="btn btn-danger-outline" id="btn-clear-sent-cn-history" type="button">清空记录</button>
+          </div>
+        </div>
+        <div id="sent-cn-history-body" style="max-height:420px;overflow-y:auto;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface-alt)"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" data-close-modal="sent-cn-history-modal" type="button">关闭</button>
       </div>
     </div>
   </div>

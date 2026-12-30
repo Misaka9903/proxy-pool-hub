@@ -266,6 +266,12 @@ def make_handler(manager: PoolManager, web_dir: Path):
                     self._send_json({"logs": manager.db.get_ip_change_logs(limit=limit, gateway_id=gid)})
                     return
 
+                if path == "/api/sent-cn/history":
+                    limit = int(qval("limit", "200"))
+                    pid = int(qval("proxy_id", "0") or 0)
+                    self._send_json({"logs": manager.db.get_sent_cn_history(limit=limit, proxy_id=pid)})
+                    return
+
                 if path == "/api/subscriptions":
                     self._send_json({
                         "subscriptions": manager.db.list_subscriptions(),
@@ -410,8 +416,14 @@ def make_handler(manager: PoolManager, web_dir: Path):
                     body = self._read_json_body()
                     ids = body.get("ids") or []
                     scope = str(body.get("scope") or "selected").strip().lower()
-                    ok, msg = manager.start_check_sent_cn(ids, scope=scope)
+                    bypass_cache = bool(body.get("bypass_cache", False))
+                    ok, msg = manager.start_check_sent_cn(ids, scope=scope, bypass_cache=bypass_cache)
                     self._send_json({"ok": ok, "message": msg}, 200 if ok else 409)
+                    return
+
+                if path == "/api/sent-cn/history/clear":
+                    manager.db.clear_sent_cn_history()
+                    self._send_json({"ok": True, "message": "已清空送中漂移记录"})
                     return
 
                 if path == "/api/actions/run":

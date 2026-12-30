@@ -67,6 +67,8 @@ def export_rows_to_bytes(rows: list[dict[str, Any]], fmt: str) -> tuple[bytes, s
                 "org": r.get("org"),
                 "google_region": r.get("google_region"),
                 "meta_region": r.get("meta_region"),
+                "google_error": r.get("google_error"),
+                "meta_error": r.get("meta_error"),
                 "sent_cn": r.get("sent_cn") or compute_sent_cn_status(r.get("google_region"), r.get("meta_region")),
                 "sent_cn_checked_at": r.get("sent_cn_checked_at"),
                 "last_checked_at": r.get("last_checked_at"),
@@ -86,7 +88,7 @@ def export_rows_to_bytes(rows: list[dict[str, Any]], fmt: str) -> tuple[bytes, s
             "endpoint", "protocol", "host", "port", "source_id", "status",
             "exit_ip", "latency_ms", "anonymity", "residential_type",
             "country_code", "country_name", "city", "asn", "isp", "org",
-            "google_region", "meta_region", "sent_cn", "sent_cn_checked_at",
+            "google_region", "meta_region", "google_error", "meta_error", "sent_cn", "sent_cn_checked_at",
             "last_checked_at", "expires_at",
         ])
         for r in rows:
@@ -99,6 +101,7 @@ def export_rows_to_bytes(rows: list[dict[str, Any]], fmt: str) -> tuple[bytes, s
                 r.get("city") or "", r.get("asn") or "", r.get("isp") or "",
                 r.get("org") or "",
                 r.get("google_region") or "", r.get("meta_region") or "",
+                r.get("google_error") or "", r.get("meta_error") or "",
                 r.get("sent_cn") or compute_sent_cn_status(r.get("google_region"), r.get("meta_region")),
                 r.get("sent_cn_checked_at") or "",
                 r.get("last_checked_at") or "", r.get("expires_at") or "",
@@ -162,6 +165,10 @@ class PoolManager:
         )
         self._next_sub_update_ts: Optional[float] = (
             now0 + sub_cfg["update_interval_hours"] * 3600 if sub_cfg["update_interval_hours"] > 0 else None
+        )
+        p_opt = self.get_probe_options()
+        self._next_sent_cn_recheck_ts: Optional[float] = (
+            now0 + p_opt["sent_cn_recheck_hours"] * 3600 if p_opt["sent_cn_recheck_hours"] > 0 else None
         )
         self._stop_event = threading.Event()
         self._sched_thread = threading.Thread(
@@ -246,18 +253,49 @@ class PoolManager:
             saved = {}
         return {
             "auto_check_sent_cn": bool(saved.get("auto_check_sent_cn", False)),
+            "sent_cn_cache_ttl_minutes": max(0, min(1440, int(saved.get("sent_cn_cache_ttl_minutes", 180)))),
+            "sent_cn_recheck_hours": max(0, min(168, int(saved.get("sent_cn_recheck_hours", 0)))),
         }
 
     def save_probe_options(self, raw: dict[str, Any]) -> dict[str, Any]:
         cfg = self.get_probe_options()
         if "auto_check_sent_cn" in raw:
             cfg["auto_check_sent_cn"] = bool(raw.get("auto_check_sent_cn"))
+        if "sent_cn_cache_ttl_minutes" in raw:
+            cfg["sent_cn_cache_ttl_minutes"] = max(0, min(1440, int(raw.get("sent_cn_cache_ttl_minutes") or 0)))
+        if "sent_cn_recheck_hours" in raw:
+            cfg["sent_cn_recheck_hours"] = max(0, min(168, int(raw.get("sent_cn_recheck_hours") or 0)))
+            with self._state_lock:
+                self._next_sent_cn_recheck_ts = (
+                    time.time() + cfg["sent_cn_recheck_hours"] * 3600 if cfg["sent_cn_recheck_hours"] > 0 else None
+                )
         self.db.set_setting("probe_options", cfg)
+        recheck_txt = f"每 {cfg['sent_cn_recheck_hours']}h" if cfg["sent_cn_recheck_hours"] > 0 else "关"
         self.log(
             "INFO",
-            f"已更新探测选项：常规测速顺带检测送中 = {'开启' if cfg['auto_check_sent_cn'] else '关闭'}",
+            f"已更新探测选项：测速顺带查送中={'开启' if cfg['auto_check_sent_cn'] else '关闭'}，IP缓存={cfg['sent_cn_cache_ttl_minutes']}分，定时复检={recheck_txt}",
         )
         return cfg
+
+    def _handle_sent_cn_drifts(self, drifts: list[dict[str, Any]]) -> None:
+        if not drifts:
+            return
+        st_map = {"clean": "双正常", "partial": "半送中", "both": "全送中", "unknown": "未知"}
+        for d in drifts:
+            old_lbl = st_map.get(d.get("old_sent_cn") or "", d.get("old_sent_cn") or "")
+            new_lbl = st_map.get(d.get("new_sent_cn") or "", d.get("new_sent_cn") or "")
+            is_worse = d.get("new_sent_cn") in ("partial", "both")
+            self.log(
+                "WARN" if is_worse else "INFO",
+                f"送中状态漂移：{d.get('node_label')} ({d.get('exit_ip') or '无IP'}) {old_lbl} → {new_lbl} · {d.get('detail')}",
+            )
+            if is_worse:
+                key = f"sent_cn_drift:{d.get('exit_ip') or d.get('proxy_id')}"
+                self.dispatch_alert(
+                    key,
+                    f"节点送中漂移：{d.get('node_label')}",
+                    f"出口 IP：{d.get('exit_ip') or '—'}\n变化：{old_lbl} → {new_lbl}\n详情：{d.get('detail')}",
+                )
 
     # ---------- Notification & Auth Settings ----------
     def get_notify_config(self, redact: bool = False) -> dict[str, Any]:
@@ -1291,6 +1329,13 @@ class PoolManager:
                         cfg = self.get_sub_schedule_config()
                         self._next_sub_probe_ts = now + cfg["probe_interval_minutes"] * 60 if cfg["probe_interval_minutes"] > 0 else None
                         actions.append("sub_probe")
+                elif self._next_sent_cn_recheck_ts is not None and now >= self._next_sent_cn_recheck_ts:
+                    if not self._lanes["sub"]["running"]:
+                        pcfg = self.get_probe_options()
+                        self._next_sent_cn_recheck_ts = (
+                            now + pcfg["sent_cn_recheck_hours"] * 3600 if pcfg["sent_cn_recheck_hours"] > 0 else None
+                        )
+                        actions.append("sent_cn_recheck")
             for action in actions:
                 if action == "pipeline":
                     self.start_pipeline(trigger="定时调度")
@@ -1300,6 +1345,12 @@ class PoolManager:
                 elif action == "sub_probe":
                     self.log("INFO", "触发定时任务：自动测速全部订阅节点（独立订阅队列）")
                     self.start_probe_all_subscriptions()
+                elif action == "sent_cn_recheck":
+                    self.log("INFO", "触发定时任务：周期复检可用订阅节点送中状态（独立订阅队列）")
+                    rows_sub, _ = self.db.query_proxies(origin="subscription", status="valid", limit=500)
+                    s_ids = [int(r["id"]) for r in rows_sub]
+                    if s_ids:
+                        self.start_check_sent_cn(s_ids, scope="selected", bypass_cache=True)
 
     # ---------- Actions ----------
     def cancel_task(self, lane: str = "all") -> bool:
@@ -1369,7 +1420,16 @@ class PoolManager:
             self.log("WARN", msg)
         return res.ok, msg, {"detail": fresh, "ok": res.ok, "latency_ms": res.latency_ms, "exit_ip": res.exit_ip, "error": res.error}
 
-    def _launch_lane(self, lane: str, mode: str, ids: Optional[list[int]], label: str, total: int = 0, phase: str = "准备中") -> tuple[bool, str]:
+    def _launch_lane(
+        self,
+        lane: str,
+        mode: str,
+        ids: Optional[list[int]],
+        label: str,
+        total: int = 0,
+        phase: str = "准备中",
+        bypass_cache: bool = False,
+    ) -> tuple[bool, str]:
         with self._state_lock:
             ln = self._lanes[lane]
             if ln["running"]:
@@ -1383,7 +1443,7 @@ class PoolManager:
             ln["total"] = total
         t = threading.Thread(
             target=self._run_worker,
-            args=(lane, mode, ids, label),
+            args=(lane, mode, ids, label, bypass_cache),
             daemon=True,
         )
         t.start()
@@ -1444,22 +1504,33 @@ class PoolManager:
         finally:
             loop.close()
 
-        self.db.update_sent_cn_results([res])
+        drifts = self.db.update_sent_cn_results([res])
+        self._handle_sent_cn_drifts(drifts)
         fresh = self.db.get_proxy_detail(int(proxy_id)) or row
         label = fresh.get("node_name") or f"{fresh['protocol']}://{fresh['host']}:{fresh['port']}"
-        g_txt = res.get("google_region") or "未知"
-        m_txt = res.get("meta_region") or "未知"
+        g_txt = res.get("google_region") or (f"未知({res['google_error']})" if res.get("google_error") else "未知")
+        m_txt = res.get("meta_region") or (f"未知({res['meta_error']})" if res.get("meta_error") else "未知")
         st_map = {"clean": "双正常", "partial": "半送中", "both": "全送中", "unknown": "未知"}
         st_txt = st_map.get(res.get("sent_cn") or "unknown", "未知")
         msg = f"送中检测：{label} · Google: {g_txt} / Meta: {m_txt}（{st_txt}）"
         lvl = "WARN" if res.get("sent_cn") in ("partial", "both") else "INFO"
         self.log(lvl, msg)
-        return True, msg, {"detail": fresh, "result": res}
+        return True, msg, {"detail": fresh, "result": res, "drifts": drifts}
 
-    def start_check_sent_cn(self, ids: list[int], scope: str = "selected") -> tuple[bool, str]:
+    def start_check_sent_cn(self, ids: list[int], scope: str = "selected", bypass_cache: bool = False) -> tuple[bool, str]:
         clean_ids = list(dict.fromkeys(int(x) for x in ids if int(x) > 0))
+        eff_bypass = bool(bypass_cache)
+        label_suffix = ""
         if not clean_ids:
-            if scope == "valid":
+            if scope == "retry_unknown":
+                clean_ids = self.db.get_unknown_sent_cn_proxy_ids(only_previously_checked=True, limit=500)
+                if not clean_ids:
+                    clean_ids = self.db.get_unknown_sent_cn_proxy_ids(only_previously_checked=False, limit=500)
+                eff_bypass = True
+                label_suffix = "·重测未知"
+                if not clean_ids:
+                    return False, "当前没有待重测的未知状态可用节点"
+            elif scope == "valid":
                 rows_all, _ = self.db.query_proxies(status="valid", limit=500)
                 clean_ids = [int(r["id"]) for r in rows_all]
             if not clean_ids:
@@ -1470,13 +1541,13 @@ class PoolManager:
         started_msgs: list[str] = []
         busy_msgs: list[str] = []
         if pub_ids:
-            ok_p, msg_p = self._launch_lane("public", "check_sent_cn", pub_ids, "检测送中(公开池)", len(pub_ids), "准备检测送中")
+            ok_p, msg_p = self._launch_lane("public", "check_sent_cn", pub_ids, f"检测送中{label_suffix}(公开池)", len(pub_ids), "准备检测送中", bypass_cache=eff_bypass)
             if ok_p:
                 started_msgs.append(f"公开池 {len(pub_ids)} 条")
             else:
                 busy_msgs.append(msg_p)
         if sub_ids:
-            ok_s, msg_s = self._launch_lane("sub", "check_sent_cn", sub_ids, "检测送中(订阅)", len(sub_ids), "准备检测送中")
+            ok_s, msg_s = self._launch_lane("sub", "check_sent_cn", sub_ids, f"检测送中{label_suffix}(订阅)", len(sub_ids), "准备检测送中", bypass_cache=eff_bypass)
             if ok_s:
                 started_msgs.append(f"订阅 {len(sub_ids)} 条")
             else:
@@ -1491,7 +1562,7 @@ class PoolManager:
     def start_verify_all(self) -> tuple[bool, str]:
         return self._launch_lane("public", "verify_all", None, "验证全部", 0, "准备验证")
 
-    def _run_worker(self, lane: str, mode: str, ids: Optional[list[int]], label: str) -> None:
+    def _run_worker(self, lane: str, mode: str, ids: Optional[list[int]], label: str, bypass_cache: bool = False) -> None:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         cancel_ev = asyncio.Event()
@@ -1500,7 +1571,7 @@ class PoolManager:
             ln["loop"] = loop
             ln["cancel_event"] = cancel_ev
         try:
-            loop.run_until_complete(self._execute_task(lane, mode, ids, label, cancel_ev))
+            loop.run_until_complete(self._execute_task(lane, mode, ids, label, cancel_ev, bypass_cache=bypass_cache))
         except Exception as exc:
             self.log("ERROR", f"{label}执行异常: {exc}")
         finally:
@@ -1522,6 +1593,7 @@ class PoolManager:
         ids: Optional[list[int]],
         label: str,
         cancel_ev: asyncio.Event,
+        bypass_cache: bool = False,
     ) -> None:
         settings = self.settings
         loop = asyncio.get_running_loop()
@@ -1618,35 +1690,57 @@ class PoolManager:
             if need_bridge:
                 self.sync_mihomo_bridge()
                 cn_targets = self.db.get_proxies_by_ids(ids)
-            self.log("INFO", f"[{label}] 开始检测 {len(cn_targets)} 条节点的 Google / Meta 送中状态（并发 8）")
+            p_opts = self.get_probe_options()
+            ttl_min = int(p_opts.get("sent_cn_cache_ttl_minutes") or 0)
+            cached_by_ip: dict[str, dict[str, Any]] = {}
+            if not bypass_cache and ttl_min > 0:
+                ips = [str(r.get("exit_ip") or "").strip() for r in cn_targets if r.get("exit_ip")]
+                cached_by_ip = self.db.get_recent_sent_cn_by_ips(ips, ttl_minutes=ttl_min)
+            self.log(
+                "INFO",
+                f"[{label}] 开始检测 {len(cn_targets)} 条节点的 Google / Meta 送中状态（并发 8，缓存命中 {len(cached_by_ip)} IP）",
+            )
             with self._state_lock:
                 ln["phase"] = "检测送中中"
                 ln["done"] = 0
                 ln["total"] = len(cn_targets)
 
-            cnt_map = {"clean": 0, "partial": 0, "both": 0, "unknown": 0}
+            all_drifts: list[dict[str, Any]] = []
 
             def on_cn_batch(chunk: list[dict[str, Any]], done: int, total: int) -> None:
-                self.db.update_sent_cn_results(chunk)
-                for item in chunk:
-                    st = item.get("sent_cn") or "unknown"
-                    cnt_map[st] = cnt_map.get(st, 0) + 1
-                cn_hits = cnt_map["partial"] + cnt_map["both"]
+                drifts = self.db.update_sent_cn_results(chunk)
+                if drifts:
+                    all_drifts.extend(drifts)
                 with self._state_lock:
                     ln["done"] = done
                     ln["total"] = total
-                    ln["phase"] = f"已检测送中 {done}/{total}（正常 {cnt_map['clean']} / 送中 {cn_hits}）"
+                    ln["phase"] = f"已检测送中 {done}/{total}"
 
-            await check_sent_cn_batch(
+            final_results = await check_sent_cn_batch(
                 cn_targets,
                 settings,
                 cancel_ev,
                 concurrency=8,
                 on_batch_done=on_cn_batch,
+                cached_by_ip=cached_by_ip,
+                retry_unknown_pass=True,
             )
+            self._handle_sent_cn_drifts(all_drifts)
+
+            cnt_map = {"clean": 0, "partial": 0, "both": 0, "unknown": 0}
+            cache_hits = 0
+            dedup_hits = 0
+            for item in final_results:
+                st = item.get("sent_cn") or "unknown"
+                cnt_map[st] = cnt_map.get(st, 0) + 1
+                if item.get("from_cache"):
+                    cache_hits += 1
+                elif item.get("deduped"):
+                    dedup_hits += 1
+            probed_cnt = max(0, len(final_results) - cache_hits - dedup_hits)
             summary = (
-                f"送中检测 {ln['done']}/{ln['total']}：双正常 {cnt_map['clean']}，"
-                f"半送中 {cnt_map['partial']}，全送中 {cnt_map['both']}，未知 {cnt_map['unknown']}"
+                f"共 {len(final_results)} 节点（实测 {probed_cnt} / 同IP去重 {dedup_hits} / 缓存 {cache_hits}）· "
+                f"双正常 {cnt_map['clean']}，半送中 {cnt_map['partial']}，全送中 {cnt_map['both']}，未知 {cnt_map['unknown']}"
             )
             with self._state_lock:
                 ln["last_summary"] = summary
